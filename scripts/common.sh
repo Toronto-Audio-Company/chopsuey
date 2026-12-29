@@ -29,6 +29,12 @@ step() { printf '\n== %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
+# ort-sys 2.0.0-rc.13 (its copy-dylibs feature) links Dawn into folders it
+# expects two levels above its own build folder. Since cargo 1.101 those
+# don't exist there and its build fails, unless they're made first.
+#   make_ort_dirs <release|debug> [triple]
+make_ort_dirs() { mkdir -p "$TARGET_DIR/${2:+$2/}$1/build/"{examples,deps}; }
+
 has_helper() { [[ -f "$ROOT/$HELPER_CRATE/Cargo.toml" ]]; }
 
 # The newest macOS any Mach-O file under the given paths needs (every

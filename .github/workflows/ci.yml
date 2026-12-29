@@ -48,6 +48,7 @@ jobs:
       - name: Tests (no stem model; tests that need it skip themselves)
         run: |
           test ! -e models/htdemucs_fp16weights.onnx
+          mkdir -p target/release/build/{examples,deps} # see make_ort_dirs in scripts/common.sh
           cargo test --release --workspace --locked
 
       # Builds the release bundles (universal once stems_helper exists), the

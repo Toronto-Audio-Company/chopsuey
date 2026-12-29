@@ -76,7 +76,8 @@ pub const HELPER_FILE: &str = "chopsuey-stems";
 /// The helper: `CHOPSUEY_STEMS_HELPER` if set, else next to this binary (a
 /// development bundle's `Contents/MacOS`), else the installer's support
 /// folder, else the cargo target folder above this binary (tests run from
-/// `target/<profile>/deps`).
+/// `target/<profile>/deps`, or with newer cargos
+/// `target/<profile>/build/<crate>/<hash>/out`).
 pub fn helper_path() -> Option<std::path::PathBuf> {
     if let Some(p) = std::env::var_os("CHOPSUEY_STEMS_HELPER") {
         return Some(p.into());
@@ -84,7 +85,7 @@ pub fn helper_path() -> Option<std::path::PathBuf> {
     let binary = own_binary_path()?;
     let beside = binary.parent().map(|dir| dir.join(HELPER_FILE));
     let installed = Path::new(SUPPORT_DIR).join(HELPER_FILE);
-    let target = binary.ancestors().nth(2).map(|dir| dir.join(HELPER_FILE));
+    let target = binary.ancestors().skip(2).take(4).map(|dir| dir.join(HELPER_FILE));
     beside.into_iter().chain([installed]).chain(target).find(|p| p.is_file())
 }
 

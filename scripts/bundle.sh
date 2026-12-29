@@ -81,6 +81,7 @@ BUNDLES=("$OUT/$NAME.vst3" "$OUT/$NAME.clap")
 HELPER=""
 if has_helper; then
   step "Building the stem helper ($HELPER_BIN)"
+  if (( UNIVERSAL )); then for t in "${TRIPLES[@]}"; do make_ort_dirs "$PROFILE" "$t"; done; else make_ort_dirs "$PROFILE"; fi
   if (( UNIVERSAL )); then
     slices=()
     for t in "${TRIPLES[@]}"; do
@@ -101,6 +102,14 @@ if has_helper; then
   fi
 fi
 
+# Where a library is in a build folder: ort puts Dawn beside the programs,
+# or in build/ since cargo 1.101 (see make_ort_dirs).
+built_lib() {
+  local f
+  for f in "$1/build/$2" "$1/$2"; do [[ -e "$f" ]] && { echo "$f"; return; }; done
+  return 1
+}
+
 # Copies every @rpath library that the binaries in Contents/MacOS link into
 # Contents/MacOS (build.rs sets @rpath = @loader_path). Today that is Dawn
 # (libwebgpu_dawn.dylib, built by ort's webgpu feature), linked by the
@@ -117,12 +126,10 @@ copy_rpath_libs() {
       srcs=()
       if (( UNIVERSAL )); then
         for t in "${TRIPLES[@]}"; do
-          found="$(out_dir "$t")/$lib"
-          [[ -e "$found" ]] && srcs+=("$found")
+          found="$(built_lib "$(out_dir "$t")" "$lib")" && srcs+=("$found")
         done
       else
-        found="$(out_dir native)/$lib"
-        [[ -e "$found" ]] && srcs+=("$found")
+        found="$(built_lib "$(out_dir native)" "$lib")" && srcs+=("$found")
       fi
       (( ${#srcs[@]} )) || die "$(basename "$bin") links @rpath/$lib, but it isn't in the build output"
       if (( ${#srcs[@]} > 1 )); then
