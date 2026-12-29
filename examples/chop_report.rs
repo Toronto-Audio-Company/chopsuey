@@ -49,7 +49,7 @@ fn main() {
                 };
                 let Some(tempo) = tempo else { continue };
                 let t0 = std::time::Instant::now();
-                let a = analyse_song(&mono, sr, tempo);
+                let a = analyse_song(&mono, sr, tempo, &[]);
                 let ms = t0.elapsed().as_millis();
                 let mut text = format!(
                     "{:60} {:6.1}s {:6.1} BPM  {} beats {} bars  {} chops  ({ms} ms)\n",

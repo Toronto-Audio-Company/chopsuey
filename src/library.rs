@@ -35,6 +35,9 @@ pub struct Config {
     /// Starred samples, by file path.
     #[serde(default)]
     pub favourites: std::collections::BTreeSet<String>,
+    /// What the user changed about a song's chops, by file path.
+    #[serde(default)]
+    pub edits: HashMap<String, SongEdits>,
     /// Detection results, by file path. Reused while size and mtime match.
     #[serde(default)]
     pub detected: HashMap<String, Detected>,
@@ -42,6 +45,23 @@ pub struct Config {
     /// Shows the list instantly on open and skips re-reading unchanged files.
     #[serde(default)]
     pub scan_cache: HashMap<String, Scanned>,
+}
+
+/// The user's own chops of a song and where they said bars start, in frames
+/// of the decoded file.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default, Debug)]
+pub struct SongEdits {
+    /// (start, end), in song order.
+    #[serde(default)]
+    pub chops: Vec<(usize, usize)>,
+    #[serde(default)]
+    pub bar_fixes: Vec<usize>,
+}
+
+impl SongEdits {
+    pub fn is_empty(&self) -> bool {
+        self.chops.is_empty() && self.bar_fixes.is_empty()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -313,6 +333,22 @@ impl Library {
         save_config(&mut st);
         drop(st);
         self.bump();
+    }
+
+    /// The user's chops and bar fixes for a song.
+    pub fn edits(&self, key: &str) -> SongEdits {
+        self.state.locked().config.edits.get(key).cloned().unwrap_or_default()
+    }
+
+    /// Saves them to disk (for the next set this song is used in).
+    pub fn set_edits(&self, key: &str, edits: &SongEdits) {
+        let mut st = self.state.locked();
+        if edits.is_empty() {
+            st.config.edits.remove(key);
+        } else {
+            st.config.edits.insert(key.to_string(), edits.clone());
+        }
+        save_config(&mut st);
     }
 
     fn cancelled(&self, generation: u64) -> bool {
@@ -619,6 +655,10 @@ fn config_path() -> PathBuf {
     if let Some(p) = std::env::var_os("TEMPO_SAMPLER_CONFIG") {
         return PathBuf::from(p);
     }
+    // Never the real one from a test that forgets to.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("tempo-sampler-test-{}", std::process::id())).join("library.json");
+    }
     app_folder("Application Support").join("library.json")
 }
 
@@ -717,6 +757,7 @@ fn merge_config(base: &Config, ours: &Config, theirs: &Config) -> Config {
         overrides: merge_map(&base.overrides, &ours.overrides, &theirs.overrides),
         tempo_scale: merge_map(&base.tempo_scale, &ours.tempo_scale, &theirs.tempo_scale),
         favourites,
+        edits: merge_map(&base.edits, &ours.edits, &theirs.edits),
         detected: merge_map(&base.detected, &ours.detected, &theirs.detected),
         scan_cache: merge_map(&base.scan_cache, &ours.scan_cache, &theirs.scan_cache),
     }

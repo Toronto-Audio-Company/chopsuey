@@ -27,6 +27,12 @@ const BANDS: usize = 16;
 const TIGHTNESS: f32 = 100.0;
 /// Chops start this long before the detected beat, so attacks aren't clipped.
 const PRE_ROLL_SECS: f32 = 0.004;
+/// `Chop::bars` of a chop the user picked in the waveform: any length, so
+/// it's in a group of its own rather than with the 1, 2 or 4-bar chops.
+pub const MINE: usize = 99;
+/// A picked chop whose ends are this close to beats (as a fraction of a
+/// beat) is that many whole beats long; otherwise its length is free.
+const ON_BEAT: f32 = 0.1;
 /// A chop with this base score (mean of repeat and seam similarity) or more
 /// is a clean loop.
 const CLEAN_LOOP: f32 = 0.8;
@@ -45,12 +51,41 @@ pub struct Chop {
     /// Sample frames in the song (start inclusive, end exclusive).
     pub start: usize,
     pub end: usize,
-    /// Bar number in the song (0-based) and length in bars.
+    /// Bar number in the song (0-based) and length in bars. `bars` is also
+    /// the group of tiles it's in: see `MINE` and `one_shots::ONE_SHOT`.
     pub first_bar: usize,
     pub bars: usize,
-    /// Exact tempo of this span, so it stretches to exactly `bars` bars.
+    /// Beats after `first_bar`'s downbeat that it starts (0 except for
+    /// chops the user picked).
+    pub first_beat: usize,
+    /// Length in beats: whole unless the user picked it off the beat; 0 for
+    /// one-shots.
+    pub beats: f32,
+    /// Exact tempo of this span, so it stretches to exactly `beats` beats.
     pub bpm: f32,
     pub score: f32,
+}
+
+impl Chop {
+    /// Repeats in time: a whole number of beats.
+    pub fn loops(&self) -> bool {
+        self.beats >= 1.0 && self.beats.fract() == 0.0
+    }
+
+    /// Where it starts, as Live counts: "24", or "24.3" for beat 3 of bar 24.
+    pub fn position(&self) -> String {
+        match self.first_beat {
+            0 => format!("{}", self.first_bar + 1),
+            b => format!("{}.{}", self.first_bar + 1, b + 1),
+        }
+    }
+
+    /// "2 bars", "1 bar", "3 beats", "2.5 beats".
+    pub fn length(&self) -> String {
+        let beats = (self.beats * 100.0).round() / 100.0;
+        let (n, unit) = if beats >= 4.0 && beats % 4.0 == 0.0 { (beats / 4.0, "bar") } else { (beats, "beat") };
+        format!("{n} {unit}{}", if n == 1.0 { "" } else { "s" })
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -63,8 +98,9 @@ pub struct SongAnalysis {
     pub chops: Vec<Chop>,
 }
 
-/// Analyses mono audio whose overall tempo is about `bpm`.
-pub fn analyse_song(mono: &[f32], sample_rate: u32, bpm: f32) -> SongAnalysis {
+/// Analyses mono audio whose overall tempo is about `bpm`. `bar_fixes` are
+/// frames where the user said a bar starts; bars count from there on.
+pub fn analyse_song(mono: &[f32], sample_rate: u32, bpm: f32, bar_fixes: &[usize]) -> SongAnalysis {
     let hop = dsp::hop_size(sample_rate);
     let n_fft = dsp::fft_size(sample_rate);
     let frame_rate = sample_rate as f32 / hop as f32;
@@ -134,7 +170,8 @@ pub fn analyse_song(mono: &[f32], sample_rate: u32, bpm: f32) -> SongAnalysis {
             mean(a).total_cmp(&mean(b))
         })
         .unwrap_or(0);
-    let bar_beats: Vec<usize> = (phase..beat_frames.len()).step_by(4).collect();
+    let beats: Vec<usize> = beat_frames.iter().map(|&f| frame_to_sample(f)).collect();
+    let bar_beats = bar_beats(&beats, phase, bar_fixes);
 
     // Per-beat spectral colour, standardised per band (song mean 0, spread
     // 1) so a change in any band counts, not just in the busiest ones.
@@ -176,6 +213,10 @@ pub fn analyse_song(mono: &[f32], sample_rate: u32, bpm: f32) -> SongAnalysis {
         let beats = bars * 4;
         for bar in 0..bar_beats.len() {
             let b0 = bar_beats[bar];
+            // Whole 4-beat bars only: not across a bar cut short by a fix.
+            if (1..=bars).any(|k| bar_beats.get(bar + k).is_some_and(|&b| b != b0 + 4 * k)) {
+                continue;
+            }
             let Some(&end_beat) = beat_frames.get(b0 + beats) else { continue };
             let Some(this) = seg(b0, beats) else { continue };
             // Skip near-silent spans (intros, fades).
@@ -204,6 +245,8 @@ pub fn analyse_song(mono: &[f32], sample_rate: u32, bpm: f32) -> SongAnalysis {
                     end,
                     first_bar: bar,
                     bars,
+                    first_beat: 0,
+                    beats: beats as f32,
                     bpm: 60.0 * beats as f32 / secs,
                     // Slight preference for longer loops when equally loopable.
                     score: 0.5 * (repeat + seam),
@@ -224,10 +267,58 @@ pub fn analyse_song(mono: &[f32], sample_rate: u32, bpm: f32) -> SongAnalysis {
         .collect();
     chops.sort_by_key(|c| (c.bars, c.start));
 
-    SongAnalysis {
-        beats: beat_frames.iter().map(|&f| frame_to_sample(f)).collect(),
-        bar_starts: bar_beats.iter().map(|&b| frame_to_sample(beat_frames[b])).collect(),
-        chops,
+    SongAnalysis { bar_starts: bar_beats.iter().map(|&b| beats[b]).collect(), beats, chops }
+}
+
+/// The beats (indices into `beats`) that start a bar: every fourth from
+/// `phase`, starting again at each fix. The bar before a fix may be short.
+fn bar_beats(beats: &[usize], phase: usize, fixes: &[usize]) -> Vec<usize> {
+    let mut fixed: Vec<usize> = fixes.iter().filter_map(|&f| nearest(beats, f)).collect();
+    fixed.sort_unstable();
+    let mut out = Vec::new();
+    let mut from = phase;
+    for next in fixed.into_iter().chain([beats.len()]) {
+        out.extend((from..next).step_by(4));
+        from = next;
+    }
+    out
+}
+
+/// Index of the value in ascending `sorted` closest to `x`.
+pub fn nearest(sorted: &[usize], x: usize) -> Option<usize> {
+    let after = sorted.partition_point(|&v| v < x);
+    [after.checked_sub(1), Some(after)]
+        .into_iter()
+        .flatten()
+        .filter(|&i| i < sorted.len())
+        .min_by_key(|&i| sorted[i].abs_diff(x))
+}
+
+/// A chop of frames `start..end` picked by the user. If both ends are on
+/// (or very near) beats it's exactly that many beats long and loops;
+/// otherwise it plays at the song's tempo and any length.
+pub fn picked(beats: &[usize], bar_starts: &[usize], start: usize, end: usize, sample_rate: u32, bpm: f32) -> Chop {
+    let end = end.max(start + 1);
+    let secs = (end - start) as f32 / sample_rate as f32;
+    let beat_frames = 60.0 / bpm * sample_rate as f32;
+    let on_beat = |x: usize| nearest(beats, x).filter(|&i| beats[i].abs_diff(x) as f32 <= beat_frames * ON_BEAT);
+    let whole = match (on_beat(start), on_beat(end)) {
+        (Some(a), Some(b)) if b > a => Some((b - a) as f32),
+        _ => None,
+    };
+    // The bar it starts in, and how many beats into it (to the nearest).
+    let near = (beat_frames * ON_BEAT) as usize;
+    let first_bar = bar_starts.partition_point(|&b| b <= start + near).saturating_sub(1);
+    let into = bar_starts.get(first_bar).map_or(0, |&b| start.saturating_sub(b));
+    Chop {
+        start,
+        end,
+        first_bar,
+        bars: MINE,
+        first_beat: ((into as f32 / beat_frames).round() as usize).min(3),
+        beats: whole.unwrap_or(secs * bpm / 60.0),
+        bpm: whole.map_or(bpm, |n| 60.0 * n / secs),
+        score: 0.0,
     }
 }
 
@@ -402,7 +493,7 @@ mod tests {
     #[test]
     fn finds_beats_and_bar_aligned_chops() {
         let (audio, bar_secs) = song();
-        let a = analyse_song(&audio, SR, BPM);
+        let a = analyse_song(&audio, SR, BPM, &[]);
         let beat_secs = 60.0 / BPM;
 
         // Beats land on the grid.
@@ -455,7 +546,59 @@ mod tests {
 
     #[test]
     fn silence_gives_no_chops() {
-        let a = analyse_song(&vec![0.0; 30 * SR as usize], SR, 100.0);
+        let a = analyse_song(&vec![0.0; 30 * SR as usize], SR, 100.0, &[]);
         assert!(a.chops.is_empty());
+    }
+
+    /// Telling it where a bar starts moves the bars from there on, and the
+    /// chops with them; earlier bars stay.
+    #[test]
+    fn bar_fix_moves_later_bars() {
+        let (audio, _) = song();
+        let before = analyse_song(&audio, SR, BPM, &[]);
+        let beat = before.beats.iter().position(|&b| b == before.bar_starts[6]).unwrap() + 1;
+        let fix = before.beats[beat];
+        // Close to the beat is enough.
+        let after = analyse_song(&audio, SR, BPM, &[fix + 300]);
+        assert_eq!(after.beats, before.beats, "the beats themselves don't move");
+        assert_eq!(after.bar_starts[..7], before.bar_starts[..7]);
+        assert_eq!(after.bar_starts[7], fix);
+        assert_eq!(after.bar_starts[8], before.beats[beat + 4]);
+        assert!(!after.chops.is_empty());
+        for c in &after.chops {
+            assert!(after.bar_starts.contains(&c.start));
+            // None spans the one-beat bar left before the fix.
+            assert!(c.end <= after.bar_starts[6] + 100 || c.start >= fix, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn picked_chops() {
+        // 120 BPM at 48 kHz: a beat is 24 000 frames; bars start on beat 1.
+        let beats: Vec<usize> = (0..40).map(|i| 1_000 + i * 24_000).collect();
+        let bars: Vec<usize> = beats.iter().copied().skip(1).step_by(4).collect();
+        let at = |a: usize, b: usize| picked(&beats, &bars, a, b, 48_000, 120.0);
+        // Two bars from bar 2.
+        let c = at(beats[5], beats[13]);
+        assert_eq!((c.beats, c.loops(), c.position(), c.length()), (8.0, true, "2".into(), "2 bars".into()));
+        assert!((c.bpm - 120.0).abs() < 1e-3);
+        // Three beats from beat 3 of bar 1.
+        let c = at(beats[3], beats[6]);
+        assert_eq!((c.beats, c.position(), c.length()), (3.0, "1.3".into(), "3 beats".into()));
+        // Nearly on the beats: still whole, at the tempo that makes it so.
+        let c = at(beats[5], beats[9] + 960);
+        assert_eq!(c.beats, 4.0);
+        assert!(c.bpm < 120.0);
+        // Off the beat: the song's tempo and a free length.
+        let c = at(beats[5] + 8_000, beats[9]);
+        assert!(!c.loops() && c.bpm == 120.0);
+        assert!((c.beats - (4.0 - 8_000.0 / 24_000.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn nearest_value() {
+        let v = [10, 20, 40];
+        assert_eq!([0, 14, 16, 30, 31, 99].map(|x| nearest(&v, x).unwrap()), [0, 0, 1, 1, 2, 2]);
+        assert_eq!(nearest(&[], 5), None);
     }
 }

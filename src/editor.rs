@@ -15,10 +15,11 @@ use std::sync::Arc;
 
 use crate::library::{BpmSource, BUILTIN_KEY, MAX_FILE_SECS};
 use crate::stems::STEM_NAMES;
+use crate::slices::Slicing;
+use crate::wave::SongWave;
 use crate::{
-    dialog, drag, ChopLength, ChopSel, Selection, Shared, StemState, Task, TempoSampler, TempoSamplerParams,
-    IntParam, IntRange,
-    TempoScale, ALL_STEMS, SONG_MIN_SECS,
+    chops, dialog, drag, key, loops, one_shots, ChopLength, Selection, Shared, SliceBy, StemState, Task, TempoSampler,
+    TempoSamplerParams, IntParam, IntRange, TempoScale, ALL_STEMS, PEAK_FRAMES, SONG_MIN_SECS,
 };
 
 /// The native view (NSView* on macOS) the host opened our editor in.
@@ -27,6 +28,16 @@ type ParentView = Arc<AtomicPtr<c_void>>;
 
 const ROW_HEIGHT: f32 = 40.0;
 
+/// Waveforms: ink while playing or selected, grey otherwise.
+pub(crate) const INK: vg::Color = vg::Color { r: 0.102, g: 0.102, b: 0.102, a: 1.0 };
+pub(crate) const GREY: vg::Color = vg::Color { r: 0.541, g: 0.541, b: 0.541, a: 1.0 };
+pub(crate) const PLAYHEAD: vg::Color = vg::Color { r: 0.0, g: 0.357, b: 0.827, a: 1.0 };
+
+/// Ink at `alpha`, for lines and tints over the waveform.
+pub(crate) fn ink(alpha: u8) -> vg::Color {
+    vg::Color::rgba(0x1a, 0x1a, 0x1a, alpha)
+}
+
 /// GUI-side model.
 ///
 /// vizia re-evaluates every bound lens (including `.map()` closures) once per
@@ -34,8 +45,8 @@ const ROW_HEIGHT: f32 = 40.0;
 /// that read the shared atomics stay live. (Timers don't work here: vizia's
 /// plugin-window backend never ticks them.)
 #[derive(Lens)]
-struct AppData {
-    shared: Arc<Shared>,
+pub(crate) struct AppData {
+    pub(crate) shared: Arc<Shared>,
     #[lens(ignore)]
     params: Arc<TempoSamplerParams>,
     #[lens(ignore)]
@@ -61,6 +72,15 @@ struct AppData {
     selected_scale: f32,
     /// The selected sample is starred.
     selected_favourite: bool,
+    /// The selected sample's key ("Am") and tempo, to work out what fits.
+    #[lens(ignore)]
+    selected_musical_key: Option<String>,
+    #[lens(ignore)]
+    selected_bpm: Option<f32>,
+    /// The sidebar's project key chooser is open.
+    show_keys: bool,
+    /// The sidebar shows only samples close to the project key.
+    fitting_only: bool,
     /// The sidebar shows starred samples only.
     favourites_only: bool,
     /// Folders the user opened or closed (relative to the default: roots
@@ -71,12 +91,9 @@ struct AppData {
     sample_count: usize,
     /// Feedback from the last action (export, drag, errors).
     message: String,
-    /// Index of the selected chop, -1 for the whole file.
-    selected_chop: i64,
-    /// Whether the last press selected something, so a drag that follows
-    /// it exports that (and not a previous selection).
+    /// What the last press was on, for a drag that follows it.
     #[lens(ignore)]
-    press_selected: bool,
+    pressed: Pressed,
     /// Key of the sidebar row under the mouse and since when (drives the
     /// marquee). By key, not position: rows move while tempos are detected.
     #[lens(ignore)]
@@ -105,7 +122,7 @@ struct AppData {
 }
 
 #[derive(Clone, Default, Data, Lens)]
-struct Row {
+pub(crate) struct Row {
     /// Sample key, or the folder path for folder rows.
     key: String,
     /// A folder (collapsible) rather than a sample.
@@ -132,11 +149,48 @@ struct Row {
     favourite: bool,
 }
 
+/// What a drag out of the window takes with it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Pressed {
+    /// The press didn't select anything that can be dragged.
+    Nothing,
+    /// The selected loop, song or chop.
+    Selection,
+    /// The slice on pad k.
+    Slice(usize),
+    /// Every pad's clip.
+    AllPads,
+    /// A MIDI clip for the pads.
+    Midi,
+}
+
 #[derive(Clone)]
-enum AppEvent {
+pub(crate) enum AppEvent {
     ToggleStem(usize),
     SetChopLength(usize),
     SelectChop(usize),
+    /// Press in the song's waveform, at this frame: the bars there.
+    PressSong(usize),
+    /// Frames picked in the waveform, while dragging.
+    Pick(usize, usize),
+    /// The drag that picked them ended; it changed this kept chop, if any.
+    Picked(Option<(usize, usize)>),
+    /// Keep the selected chop among the user's own, or drop it from them.
+    ToggleKept,
+    /// A bar starts where the selected chop does, or (if it does already)
+    /// forget all such corrections.
+    FixBars,
+    SetSlicing(Slicing),
+    /// Press on slice tile k: play it like its pad.
+    PressSlice(usize),
+    /// Press on something that only drags (all pads, MIDI).
+    PressDragOnly(Pressed),
+    ToggleRepitch,
+    SetProjectKey(i32),
+    ToggleKeys,
+    ToggleFittingOnly,
+    /// Transpose the selected sample into the project key.
+    FitKey,
     WholeSong,
     RefreshRows,
     Search(String),
@@ -201,8 +255,20 @@ impl AppData {
         // filter keeps starred samples only.
         let words: Vec<&str> = needle.split_whitespace().collect();
         let fav_only = self.favourites_only;
+        // How far each sample is from the project key, as it would play.
+        let project = key::project_key_name(self.params.project_key.value());
+        let tempo = self.shared.transport.tempo.load(Ordering::Relaxed);
+        let repitch = self.params.repitch.value();
+        let to_fit = |e: &crate::library::Entry| {
+            let already = if repitch { loops::repitch_semitones(e.bpm?, tempo) } else { 0.0 };
+            key::shift_to_fit(e.musical_key.as_deref()?, project.as_deref()?, already)
+        };
+        let fitting_only = self.fitting_only && project.is_some();
         let matches = |e: &crate::library::Entry| {
             if fav_only && !e.favourite {
+                return false;
+            }
+            if fitting_only && !to_fit(e).is_some_and(|st| st.abs() <= FITTING_SEMITONES) {
                 return false;
             }
             let key = e.musical_key.as_deref().unwrap_or("").to_lowercase();
@@ -225,8 +291,13 @@ impl AppData {
                         Some(beats) if e.is_loop() => format_bars(beats),
                         _ => format_duration(e.secs),
                     };
+                    let fit = match to_fit(e) {
+                        Some(st) if st.abs() < 0.05 => " · fits".to_string(),
+                        Some(st) => format!(" · {} st", signed_semitones(st)),
+                        None => String::new(),
+                    };
                     match &e.musical_key {
-                        Some(k) => format!("{} BPM · {k} · {length}", format_bpm(b)),
+                        Some(k) => format!("{} BPM · {k} · {length}{fit}", format_bpm(b)),
                         None => format!("{} BPM · {length}", format_bpm(b)),
                     }
                 }
@@ -351,6 +422,8 @@ impl AppData {
                 None => format!("{tempo} · {length}"),
             };
             self.selected_favourite = e.favourite;
+            self.selected_musical_key = e.musical_key.clone();
+            self.selected_bpm = e.bpm;
             self.selected_is_song = !e.is_loop() && e.secs >= SONG_MIN_SECS;
             self.selected_is_loop = e.is_loop();
             self.selected_scale = e.scale;
@@ -374,9 +447,62 @@ impl AppData {
         set_param(cx, &self.params.picked, !self.params.picked.value());
     }
 
+    /// Plays the selection while the mouse is held, from a press that a
+    /// drag may follow.
+    fn play_pressed(&mut self) {
+        self.message.clear();
+        self.shared.preview.store(true, Ordering::Relaxed);
+        self.pressed = Pressed::Selection;
+    }
+
+    /// Semitones the selected sample moves by matching the tempo with speed.
+    fn repitched_by(&self) -> f32 {
+        let one_shot = || self.shared.selected_chop().is_some_and(|(_, c)| c.bars == one_shots::ONE_SHOT);
+        match self.selected_bpm {
+            Some(bpm) if self.params.repitch.value() && !one_shot() => {
+                loops::repitch_semitones(bpm, self.shared.transport.tempo.load(Ordering::Relaxed))
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Transpose and Detune that would put the selected sample in the
+    /// project key, unless they're already set to that.
+    fn fitting_pitch(&self) -> Option<loops::Pitch> {
+        let project = key::project_key_name(self.params.project_key.value())?;
+        let shift = key::shift_to_fit(self.selected_musical_key.as_deref()?, &project, self.repitched_by())?;
+        let now = self.params.pitch();
+        let fit = loops::Pitch::from_semitones(shift, now.repitch);
+        let cents = |p: loops::Pitch| p.semitones * 100 + p.cents;
+        // An octave away fits as well, and nobody hears 5 cents (a song at
+        // 119.7 BPM repitched to 120 is 4 off).
+        ((cents(fit) - cents(now) + 600).rem_euclid(1200) - 600).abs().gt(&5).then_some(fit)
+    }
+
+    /// What `pressed` is on, as files to drag.
+    fn files_to_drag(&mut self) -> Result<Vec<std::path::PathBuf>, String> {
+        match self.pressed {
+            Pressed::Nothing => Ok(Vec::new()),
+            Pressed::Selection => self.shared.export_current().map(|p| vec![p]),
+            Pressed::Slice(k) => {
+                let clip = self.shared.pad_set().and_then(|set| set.clips.get(k).cloned());
+                self.shared.write_export(clip.ok_or("that slice is still being cut")?).map(|p| vec![p])
+            }
+            Pressed::AllPads => self.shared.export_pads(),
+            Pressed::Midi => {
+                let (path, played) = self.shared.export_midi()?;
+                self.message = match played {
+                    true => "MIDI of what you last played on the pads".into(),
+                    false => "MIDI of the pads in order (play them from MIDI first to get your own pattern)".into(),
+                };
+                Ok(vec![path])
+            }
+        }
+    }
+
     /// Makes `key` the active loop and re-renders it.
     fn select_key(&mut self, key: &str) {
-        self.press_selected = false;
+        self.pressed = Pressed::Nothing;
         let Some(entry) = self.shared.library.entry(key) else { return };
         let Some(bpm) = entry.bpm else {
             self.message = format!("{}: no tempo yet", entry.name);
@@ -402,10 +528,9 @@ impl AppData {
             }
         }
         self.selected_key = entry.key;
-        self.selected_chop = -1;
         self.message.clear();
         self.request_render();
-        self.press_selected = true;
+        self.pressed = Pressed::Selection;
         self.rebuild_rows();
     }
 }
@@ -414,6 +539,14 @@ impl AppData {
 impl Model for AppData {
     fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
         crate::safety::guard("ui event", || {
+            // Whatever was pressed may be gone by the time the mouse is let
+            // go (its tiles were rebuilt): never leave it playing.
+            event.map(|e, _| {
+                if let WindowEvent::MouseUp(MouseButton::Left) = e {
+                    self.shared.preview.store(false, Ordering::Relaxed);
+                    self.shared.release_pad();
+                }
+            });
             event.map(|e, _| match e {
                 AppEvent::ToggleStem(i) => {
                     let key = self.shared.selection.locked().key.clone();
@@ -441,32 +574,127 @@ impl Model for AppData {
                     self.shared.save_session();
                 }
                 AppEvent::SelectChop(index) => {
-                    self.press_selected = false;
-                    let Some(view) = self.shared.song_view.locked().clone() else { return };
+                    self.pressed = Pressed::Nothing;
+                    let Some(view) = self.shared.view() else { return };
                     let Some(chop) = view.chops.get(*index).cloned() else { return };
-                    let number = chop_number(&view.chops, *index);
-                    {
-                        let mut sel = self.shared.selection.locked();
-                        if sel.key != view.key {
-                            return;
-                        }
-                        sel.chop = Some(ChopSel { index: *index, number, chop: chop.clone() });
+                    // Browsing chops: slicing left on from before would swap
+                    // these tiles for slices under the mouse.
+                    if self.shared.slicing() != Slicing::Off {
+                        self.shared.set_slicing(Slicing::Off);
+                        set_param(cx, &self.params.slice, SliceBy::Off);
                     }
-                    self.selected_chop = *index as i64;
+                    self.shared.reveal(&view, chop.start, chop.end);
+                    self.shared.select_chop(chop);
+                    self.request_render();
+                    self.mark_set_changed(cx);
+                    self.play_pressed();
+                }
+                AppEvent::PressSong(frame) => {
+                    self.pressed = Pressed::Nothing;
+                    let Some(view) = self.shared.view() else { return };
+                    let bars = match self.shared.chop_length.load(Ordering::Relaxed) {
+                        one_shots::ONE_SHOT | chops::MINE => 1,
+                        bars => bars,
+                    };
+                    let Some(chop) = view.bars_at(*frame, bars) else { return };
+                    self.shared.select_chop(chop);
+                    self.request_render();
+                    self.mark_set_changed(cx);
+                    self.play_pressed();
+                }
+                AppEvent::Pick(start, end) => {
+                    if self.shared.pick(*start, *end) {
+                        self.request_render();
+                    }
+                }
+                AppEvent::Picked(kept) => {
+                    // A kept chop that was changed stays kept, as it is now.
+                    if kept.is_some_and(|k| self.shared.selected_chop().is_some_and(|(_, c)| (c.start, c.end) != k)) {
+                        self.shared.keep_chop(*kept);
+                        self.request_render();
+                    }
+                    self.mark_set_changed(cx);
+                }
+                AppEvent::ToggleKept => {
+                    if self.shared.selected_chop().is_none() {
+                        self.message = "Pick a chop first: drag across the waveform".into();
+                        return;
+                    }
+                    if self.shared.is_kept() {
+                        self.shared.forget_chop();
+                    } else {
+                        self.shared.keep_chop(None);
+                        set_param(cx, &self.params.chop_length, ChopLength::Mine);
+                    }
                     self.message.clear();
                     self.request_render();
                     self.mark_set_changed(cx);
-                    self.shared.preview.store(true, Ordering::Relaxed);
-                    self.press_selected = true;
+                }
+                AppEvent::FixBars => {
+                    match bar_fix(&self.shared) {
+                        BarFix::At(frame) => self.shared.fix_bars(Some(frame)),
+                        BarFix::Reset => self.shared.fix_bars(None),
+                        BarFix::None => {
+                            self.message = "Pick a chop that starts where a bar should: drag across the waveform".into();
+                            return;
+                        }
+                    }
+                    self.message.clear();
+                    self.mark_set_changed(cx);
+                }
+                AppEvent::SetSlicing(slicing) => {
+                    self.message.clear();
+                    // In a song, a chop gets sliced: the first, if none is
+                    // selected. One-shots are a single hit already.
+                    if let (Some(view), true) = (self.shared.view(), *slicing != Slicing::Off) {
+                        let chop = self.shared.selected_chop().map(|(_, c)| c);
+                        if chop.is_none_or(|c| c.bars == one_shots::ONE_SHOT) {
+                            let first = match view.group(self.shared.chop_length.load(Ordering::Relaxed)) {
+                                g if g.is_empty() || view.chops[g.start].bars == one_shots::ONE_SHOT => 0,
+                                g => g.start,
+                            };
+                            let sliceable = view.chops.get(first).filter(|c| c.bars != one_shots::ONE_SHOT);
+                            let Some(chop) = sliceable.cloned() else {
+                                self.message = "Pick a chop to slice: drag across the waveform".into();
+                                return;
+                            };
+                            self.shared.reveal(&view, chop.start, chop.end);
+                            self.shared.select_chop(chop);
+                            self.request_render();
+                        }
+                    }
+                    self.shared.set_slicing(*slicing);
+                    set_param(cx, &self.params.slice, SliceBy::from_slicing(*slicing));
+                }
+                AppEvent::PressSlice(k) => {
+                    self.message.clear();
+                    self.shared.press_pad(*k);
+                    self.pressed = Pressed::Slice(*k);
+                }
+                AppEvent::PressDragOnly(what) => self.pressed = *what,
+                AppEvent::ToggleRepitch => set_param(cx, &self.params.repitch, !self.params.repitch.value()),
+                AppEvent::SetProjectKey(key) => set_param(cx, &self.params.project_key, *key),
+                AppEvent::ToggleKeys => self.show_keys = !self.show_keys,
+                AppEvent::ToggleFittingOnly => {
+                    self.fitting_only = !self.fitting_only;
+                    self.list_to_top = true;
+                    self.rebuild_rows();
+                    if self.fitting_only && self.params.project_key.value() == 0 {
+                        self.message = "Choose the project key first".into();
+                        self.show_keys = true;
+                    }
+                }
+                AppEvent::FitKey => {
+                    if let Some(pitch) = self.fitting_pitch() {
+                        set_param(cx, &self.params.transpose, pitch.semitones);
+                        set_param(cx, &self.params.detune, pitch.cents);
+                    }
                 }
                 AppEvent::WholeSong => {
                     self.shared.selection.locked().chop = None;
-                    self.selected_chop = -1;
-                    self.message.clear();
                     self.request_render();
                     self.mark_set_changed(cx);
-                    self.shared.preview.store(true, Ordering::Relaxed);
-                    self.press_selected = true;
+                    self.play_pressed();
                 }
                 AppEvent::RefreshRows => {
                     // Development: TEMPO_SAMPLER_DEMO_SEARCH=<text> prefills the search once.
@@ -487,6 +715,7 @@ impl Model for AppData {
                             };
                             if let Some(key) = key {
                                 self.select_key(&key);
+                                set_param(cx, &self.params.tempo_scale, TempoScale::from_factor(self.selected_scale));
                                 self.shared.preview.store(true, Ordering::Relaxed);
                             }
                         }
@@ -511,7 +740,7 @@ impl Model for AppData {
                     let key = row.key.clone();
                     if row.is_folder {
                         // Open or close the folder; never a drag source.
-                        self.press_selected = false;
+                        self.pressed = Pressed::Nothing;
                         if !self.search.trim().is_empty() {
                             return; // while searching, matching folders stay open
                         }
@@ -523,7 +752,7 @@ impl Model for AppData {
                         self.select_key(&key);
                         self.mark_set_changed(cx);
                         // Held down: audition it, like a sample browser.
-                        if self.press_selected {
+                        if self.pressed == Pressed::Selection {
                             self.shared.preview.store(true, Ordering::Relaxed);
                         }
                         // The tempo parameter shows this file's ½× / 1× / 2×.
@@ -570,6 +799,7 @@ impl Model for AppData {
                 }
                 AppEvent::StopPreview => {
                     self.shared.preview.store(false, Ordering::Relaxed);
+                    self.shared.release_pad();
                 }
                 AppEvent::HoverSlot(slot) => {
                     if let Some(row) = self.slot_row(*slot) {
@@ -584,19 +814,14 @@ impl Model for AppData {
                         self.hover_slot = None;
                     }
                 }
-                AppEvent::Audition => {
-                    self.message.clear();
-                    self.shared.preview.store(true, Ordering::Relaxed);
-                    self.press_selected = true;
-                }
+                AppEvent::Audition => self.play_pressed(),
                 AppEvent::StartDrag => {
                     // The OS takes the mouse from here, so the release never arrives.
                     self.shared.preview.store(false, Ordering::Relaxed);
-                    if !self.press_selected {
-                        return; // the press didn't select anything draggable
-                    }
-                    let result = self.shared.export_current().and_then(|path| {
-                        drag::start_file_drag(self.parent_view.load(Ordering::Acquire), &path)
+                    self.shared.release_pad();
+                    let result = self.files_to_drag().and_then(|files| match files.is_empty() {
+                        true => Ok(()), // the press was on nothing draggable
+                        false => drag::start_file_drag(self.parent_view.load(Ordering::Acquire), &files),
                     });
                     if let Err(e) = result {
                         self.message = format!("Drag failed: {e}");
@@ -663,6 +888,35 @@ fn format_bars(beats: f32) -> String {
         format!("{bars} bars")
     } else {
         format!("{beats} beats")
+    }
+}
+
+/// Samples at most this many semitones off count as close to the project
+/// key: far enough to be useful, near enough not to sound pitched.
+const FITTING_SEMITONES: f32 = 2.05;
+
+/// "+2", "-1.3", "0".
+fn signed_semitones(st: f32) -> String {
+    let tenths = (st * 10.0).round() / 10.0;
+    if tenths.fract() == 0.0 { crate::signed(tenths as i32) } else { format!("{tenths:+.1}") }
+}
+
+/// What the "Bar starts here" button would do.
+#[derive(Clone, Copy, PartialEq)]
+enum BarFix {
+    /// Nothing: no chop is selected, or it starts on a bar already.
+    None,
+    At(usize),
+    /// Back to the bars as detected.
+    Reset,
+}
+
+fn bar_fix(shared: &Shared) -> BarFix {
+    let Some(view) = shared.view() else { return BarFix::None };
+    match shared.selected_chop() {
+        Some((_, c)) if !view.bar_starts.contains(&view.snap(c.start)) => BarFix::At(view.snap(c.start)),
+        _ if !view.bar_fixes.is_empty() => BarFix::Reset,
+        _ => BarFix::None,
     }
 }
 
@@ -744,7 +998,11 @@ pub(crate) fn create(
         if let Some(bits) = std::env::var("TEMPO_SAMPLER_DEMO_STEMS").ok().and_then(|b| u8::from_str_radix(&b, 2).ok()) {
             shared.stem_switches.store(bits, Ordering::Relaxed);
         }
-        // Development: TEMPO_SAMPLER_DEMO_LENGTH=<bars> (0: one shots) picks the chop grid.
+        // Development: TEMPO_SAMPLER_DEMO_SLICE=<n> slices (1: 1/4 ... 4: hits).
+        if let Some(n) = std::env::var("TEMPO_SAMPLER_DEMO_SLICE").ok().and_then(|n| n.parse::<usize>().ok()) {
+            shared.set_slicing(Slicing::from_index(n));
+        }
+        // Development: TEMPO_SAMPLER_DEMO_LENGTH=<bars> (0: one shots, 99: mine) picks the chop grid.
         if let Some(bars) = std::env::var("TEMPO_SAMPLER_DEMO_LENGTH").ok().and_then(|b| b.parse::<usize>().ok()) {
             shared.chop_length.store(bars, Ordering::Relaxed);
         }
@@ -766,6 +1024,10 @@ pub(crate) fn create(
             selected_is_loop: false,
             selected_scale: 1.0,
             selected_favourite: false,
+            selected_musical_key: None,
+            selected_bpm: None,
+            show_keys: false,
+            fitting_only: false,
             favourites_only: false,
             // Development: TEMPO_SAMPLER_DEMO_HOVER=<key> starts as if that
             // sidebar row were hovered (to see the marquee in screenshots).
@@ -782,9 +1044,7 @@ pub(crate) fn create(
             toggled_folders: Default::default(),
             sample_count: 0,
             message: String::new(),
-            // A chop restored from the Live set shows as selected.
-            selected_chop: shared.selection.locked().chop.as_ref().map_or(-1, |c| c.index as i64),
-            press_selected: true,
+            pressed: Pressed::Selection,
         }
         .build(cx);
 
@@ -792,6 +1052,18 @@ pub(crate) fn create(
         Binding::new(
             cx,
             AppData::shared.map(|s| s.library.version.load(Ordering::Relaxed)),
+            |cx, _| cx.emit(AppEvent::RefreshRows),
+        );
+        // And when what fits the project key changes: the key itself, or
+        // (repitching) the tempo, to the nearest half BPM.
+        Binding::new(
+            cx,
+            AppData::root.map(|d| {
+                let project = d.params.project_key.value();
+                let repitch = project > 0 && d.params.repitch.value();
+                let tempo = d.shared.transport.tempo.load(Ordering::Relaxed);
+                (project, if repitch { (tempo * 2.0).round() as i32 } else { 0 })
+            }),
             |cx, _| cx.emit(AppEvent::RefreshRows),
         );
 
@@ -943,8 +1215,8 @@ fn marquee_offset(dist: f32, t: f32) -> f32 {
     (x * 2.0).round() / 2.0 // half-pixel steps: fewer redraws, still smooth
 }
 
-/// Width of `text` in Inter at `size` px (sum of glyph advances).
-fn text_width(text: &str, size: f32, bold: bool) -> f32 {
+/// Inter's outlines and metrics.
+pub(crate) fn inter(bold: bool) -> &'static ttf_parser::Face<'static> {
     static FACES: std::sync::OnceLock<(ttf_parser::Face<'static>, ttf_parser::Face<'static>)> = std::sync::OnceLock::new();
     let (regular, heavy) = FACES.get_or_init(|| {
         (
@@ -952,7 +1224,12 @@ fn text_width(text: &str, size: f32, bold: bool) -> f32 {
             ttf_parser::Face::parse(include_bytes!("../assets/fonts/Inter-Bold.ttf"), 0).expect("Inter"),
         )
     });
-    let face = if bold { heavy } else { regular };
+    if bold { heavy } else { regular }
+}
+
+/// Width of `text` in Inter at `size` px (sum of glyph advances).
+fn text_width(text: &str, size: f32, bold: bool) -> f32 {
+    let face = inter(bold);
     let units: u32 = text
         .chars()
         .map(|c| face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).unwrap_or(0) as u32)
@@ -1168,6 +1445,16 @@ fn sidebar(cx: &mut Context) {
         VStack::new(cx, |cx| {
             nav_item(cx, ICON_STAR_FILLED, "Favourites", || AppEvent::ToggleFavouritesOnly)
                 .checked(AppData::favourites_only);
+            nav_item(
+                cx,
+                ICON_MUSIC,
+                AppData::root.map(|d| match key::project_key_name(d.params.project_key.value()) {
+                    Some(k) => format!("Project key: {k}"),
+                    None => "Project key".to_string(),
+                }),
+                || AppEvent::ToggleKeys,
+            );
+            key_chooser(cx);
             nav_item(cx, ICON_FOLDER_PLUS, "Add folder", || AppEvent::AddFolder);
             nav_item(
                 cx,
@@ -1183,6 +1470,44 @@ fn sidebar(cx: &mut Context) {
     })
     .class("sidebar")
     .height(Stretch(1.0));
+}
+
+/// The 24 keys (major above, minor below), and the filter they're for.
+/// Pressing the chosen key again clears it.
+fn key_chooser(cx: &mut Context) {
+    let project = AppData::root.map(|d| d.params.project_key.value());
+    Binding::new(cx, AppData::show_keys, move |cx, show| {
+        if !show.get(cx) {
+            return;
+        }
+        VStack::new(cx, move |cx| {
+            for row in 0..4 {
+                HStack::new(cx, move |cx| {
+                    for column in 0..6 {
+                        let key = row * 6 + column + 1;
+                        let name = key::project_key_name(key).unwrap_or_default();
+                        Button::new(
+                            cx,
+                            move |cx| {
+                                let now = AppData::root.map(|d| d.params.project_key.value()).get(cx);
+                                cx.emit(AppEvent::SetProjectKey(if now == key { 0 } else { key }));
+                            },
+                            move |cx| Label::new(cx, &name),
+                        )
+                        .class("key")
+                        .width(Stretch(1.0))
+                        .checked(project.map(move |p| *p == key));
+                    }
+                })
+                .col_between(Pixels(4.0))
+                .height(Pixels(24.0));
+            }
+            nav_item(cx, ICON_FILTER, "Within 2 semitones", || AppEvent::ToggleFittingOnly)
+                .checked(AppData::fitting_only);
+        })
+        .class("key-chooser")
+        .height(Auto);
+    });
 }
 
 fn folder_list(cx: &mut Context) {
@@ -1230,7 +1555,8 @@ fn sheet(cx: &mut Context) {
     VStack::new(cx, |cx| {
         title_block(cx);
         song_cards(cx);
-        Element::new(cx).height(Stretch(1.0));
+        // The chops card fills the sheet itself.
+        Element::new(cx).height(Stretch(1.0)).toggle_class("hidden", AppData::root.map(fills_sheet));
         status_line(cx);
         update_line(cx);
     })
@@ -1276,8 +1602,22 @@ fn title_block(cx: &mut Context) {
             )
             .class("subdued")
             .text_wrap(false)
+            .overflow(Overflow::Hidden)
             .width(Stretch(1.0));
+            // Only while there's a project key it isn't in.
+            Button::new(cx, |cx| cx.emit(AppEvent::FitKey), |cx| {
+                Label::new(
+                    cx,
+                    AppData::root.map(|d| {
+                        let st = d.fitting_pitch().map(|p| p.semitones as f32 + p.cents as f32 / 100.0);
+                        st.map(|st| format!("{} st to fit", signed_semitones(st))).unwrap_or_default()
+                    }),
+                )
+            })
+            .class("fit")
+            .toggle_class("hidden", AppData::root.map(|d| d.fitting_pitch().is_none()));
             pitch_controls(cx);
+            repitch_switch(cx);
             tempo_switch(cx);
         })
         .class("title-controls")
@@ -1300,6 +1640,24 @@ fn tempo_switch(cx: &mut Context) {
             Button::new(cx, move |cx| cx.emit(AppEvent::SetTempoScale(scale)), move |cx| Label::new(cx, label))
                 .checked(AppData::selected_scale.map(move |s| *s == scale));
         }
+    })
+    .class("segmented");
+}
+
+/// On: tempo changes move the pitch, like a record (Live's Re-Pitch), and
+/// this says by how much. Off: the pitch stays (stretching).
+fn repitch_switch(cx: &mut Context) {
+    HStack::new(cx, |cx| {
+        Button::new(cx, |cx| cx.emit(AppEvent::ToggleRepitch), |cx| {
+            Label::new(
+                cx,
+                AppData::root.map(|d| match d.repitched_by() {
+                    st if st.abs() < 0.05 => "Repitch".to_string(),
+                    st => format!("Repitch {} st", signed_semitones(st)),
+                }),
+            )
+        })
+        .checked(AppData::root.map(|d| d.params.repitch.value()));
     })
     .class("segmented");
 }
@@ -1423,8 +1781,10 @@ impl View for PitchBox {
 
 /// Tabler "star" outline (in vizia's bundled icon font, not in its list of names).
 const ICON_STAR: &str = "\u{eb2e}";
-/// Tabler "key" and "bug" (the font has them; vizia names only some).
-
+/// Tabler "music", "filter" and "grip-vertical" (likewise).
+const ICON_MUSIC: &str = "\u{eafc}";
+const ICON_FILTER: &str = "\u{eaa5}";
+const ICON_GRIP: &str = "\u{ec01}";
 /// Tabler "external-link" (in vizia's bundled icon font, not in its list of names).
 const ICON_EXTERNAL_LINK: &str = "\u{ea99}";
 
@@ -1435,25 +1795,20 @@ fn show_in_finder(cx: &mut Context) {
         .top(Pixels(5.0));
 }
 
+/// Whether the last card runs to the bottom of the sheet (its tiles scroll).
+fn fills_sheet(d: &AppData) -> bool {
+    d.selected_is_song || d.shared.slice_tiles.load(Ordering::Relaxed) > 0
+}
+
 /// Stems and chops cards for songs; one wide waveform tile for short files.
 fn song_cards(cx: &mut Context) {
-    // -1: not a song (or not analysed yet); otherwise the analysis version.
-    let song_version = AppData::shared.map(|s| {
-        let key = s.selection.locked().key.clone();
-        let has = s.song_view.locked().as_ref().is_some_and(|v| v.key == key);
-        if has {
-            s.song_view_version.load(Ordering::Relaxed) as i64
-        } else {
-            -1
-        }
-    });
     Binding::new(cx, AppData::selected_is_song, move |cx, is_song| {
         if !is_song.get(cx) {
             loop_card(cx);
             return;
         }
-        Binding::new(cx, song_version, |cx, version| {
-            if version.get(cx) < 0 {
+        Binding::new(cx, AppData::shared.map(|s| s.view().is_some()), |cx, analysed| {
+            if !analysed.get(cx) {
                 VStack::new(cx, |cx| {
                     Label::new(cx, "Finding chops…");
                 })
@@ -1463,102 +1818,96 @@ fn song_cards(cx: &mut Context) {
                 return;
             }
             let shared = AppData::shared.get(cx);
-            let Some(view) = shared.song_view.locked().clone() else { return };
+            let Some(view) = shared.view() else { return };
             // Development: TEMPO_SAMPLER_DEMO_CHOP=<n> selects tile n (1-based) of
             // the current length once.
             static DEMO_CHOP_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if let Some(n) = std::env::var("TEMPO_SAMPLER_DEMO_CHOP").ok().and_then(|n| n.parse::<usize>().ok()) {
                 if !DEMO_CHOP_DONE.swap(true, Ordering::Relaxed) {
-                    let length = chop_length_lens().get(cx);
-                    let index = (0..view.chops.len()).filter(|&i| view.chops[i].bars == length).nth(n.saturating_sub(1));
-                    if let Some(i) = index {
+                    if let Some(i) = view.group(chop_length_lens().get(cx)).nth(n.saturating_sub(1)) {
                         cx.emit(AppEvent::SelectChop(i));
                     }
                 }
             }
             stems_card(cx);
-            chops_card(cx, shared, view);
+            chops_card(cx, shared);
         });
     });
 }
 
 fn stems_card(cx: &mut Context) {
-    VStack::new(cx, |cx| {
-        centred(HStack::new(cx, |cx| {
-            Icon::new(cx, ICON_ADJUSTMENTS_ALT).class("lead-icon");
-            Label::new(cx, "Stems").width(Stretch(1.0));
-            Label::new(
-                cx,
-                // Progress while splitting; nothing once ready.
-                AppData::shared.map(|s| {
-                    let key = s.selection.locked().key.clone();
-                    let (k, st) = s.stem_state.locked().clone();
-                    match st {
-                        _ if k != key => String::new(),
-                        StemState::Loading => "Loading…".into(),
-                        StemState::Splitting => {
-                            format!("Splitting {:.0}%", s.stem_progress.load(Ordering::Relaxed) * 100.0)
-                        }
-                        StemState::Failed(_) => "Split failed".into(),
-                        StemState::Ready | StemState::Idle => String::new(),
+    centred(HStack::new(cx, |cx| {
+        Icon::new(cx, ICON_ADJUSTMENTS_ALT).class("lead-icon");
+        Label::new(
+            cx,
+            // Progress while splitting; just the name once ready.
+            AppData::shared.map(|s| {
+                let key = s.selection.locked().key.clone();
+                let (k, st) = s.stem_state.locked().clone();
+                match st {
+                    StemState::Loading if k == key => "Loading…".to_string(),
+                    StemState::Splitting if k == key => {
+                        format!("Splitting {:.0}%", s.stem_progress.load(Ordering::Relaxed) * 100.0)
                     }
-                }),
-            )
-            .class("note");
-        }))
-        .class("card-title")
-        .col_between(Pixels(8.0));
-
-        HStack::new(cx, |cx| {
-            // One lookup shared by the four buttons (lenses run every frame).
-            let ready = AppData::shared.map(|s| {
-                let sel = s.selection.locked();
-                s.stems_for(&sel.key).is_some()
-            });
-            for (i, name) in STEM_NAMES.iter().enumerate() {
-                let label = {
-                    let mut c = name.chars();
-                    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
-                };
-                let on = AppData::shared.map(move |s| s.stem_switches.load(Ordering::Relaxed) & (1 << i) != 0);
-                // On/off button: indicator light and name. A plain row
-                // (not a vizia Button) so the name can fill the middle.
-                centred(HStack::new(cx, move |cx| {
-                    Element::new(cx)
-                        .class("led")
-                        .class(name)
-                        .top(Stretch(1.0))
-                        .bottom(Stretch(1.0))
-                        .hoverable(false);
-                    Label::new(cx, &label).class("stem-name").width(Stretch(1.0)).hoverable(false);
-                }))
-                .class("stem")
-                .col_between(Pixels(8.0))
-                .child_left(Pixels(16.0))
-                .child_right(Pixels(16.0))
-                .width(Stretch(1.0))
-                .height(Pixels(40.0))
-                .checked(on)
-                .toggle_class("disabled", ready.map(|r| !*r))
-                .on_press(move |cx| cx.emit(AppEvent::ToggleStem(i)));
-            }
-        })
-        .col_between(Pixels(8.0))
-        .height(Auto);
-    })
+                    StemState::Failed(_) if k == key => "Split failed".into(),
+                    _ => "Stems".into(),
+                }
+            }),
+        )
+        .text_wrap(false)
+        .width(Pixels(96.0));
+        // One lookup shared by the four buttons (lenses run every frame).
+        let ready = AppData::shared.map(|s| {
+            let sel = s.selection.locked();
+            s.stems_for(&sel.key).is_some()
+        });
+        for (i, name) in STEM_NAMES.iter().enumerate() {
+            let label = {
+                let mut c = name.chars();
+                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+            };
+            let on = AppData::shared.map(move |s| s.stem_switches.load(Ordering::Relaxed) & (1 << i) != 0);
+            // On/off button: indicator light and name. A plain row
+            // (not a vizia Button) so the name can fill the middle.
+            centred(HStack::new(cx, move |cx| {
+                Element::new(cx)
+                    .class("led")
+                    .class(name)
+                    .top(Stretch(1.0))
+                    .bottom(Stretch(1.0))
+                    .hoverable(false);
+                Label::new(cx, &label).class("stem-name").width(Stretch(1.0)).hoverable(false);
+            }))
+            .class("stem")
+            .col_between(Pixels(8.0))
+            .child_left(Pixels(16.0))
+            .child_right(Pixels(16.0))
+            .width(Stretch(1.0))
+            .height(Pixels(40.0))
+            .checked(on)
+            .toggle_class("disabled", ready.map(|r| !*r))
+            .on_press(move |cx| cx.emit(AppEvent::ToggleStem(i)));
+        }
+    }))
     .class("card")
-    .height(Auto);
+    .class("card-title")
+    .class("stems")
+    .col_between(Pixels(8.0))
+    .height(Pixels(72.0));
 }
 
-fn chops_card(cx: &mut Context, shared: Arc<Shared>, view: Arc<crate::SongView>) {
+/// The chops of a song: its waveform to pick them in, and tiles of them (or
+/// of the selected one's slices).
+fn chops_card(cx: &mut Context, shared: Arc<Shared>) {
     VStack::new(cx, |cx| {
         centred(HStack::new(cx, |cx| {
             Icon::new(cx, ICON_CUT).class("lead-icon");
             Label::new(cx, "Chops").width(Stretch(1.0));
             HStack::new(cx, |cx| {
-                for bars in [2usize, 4, 1, crate::one_shots::ONE_SHOT] {
+                for bars in [1usize, 2, 4, one_shots::ONE_SHOT, chops::MINE] {
                     let label = match bars {
-                        crate::one_shots::ONE_SHOT => "One shots".to_string(),
+                        one_shots::ONE_SHOT => "One shots".to_string(),
+                        chops::MINE => "Mine".to_string(),
                         1 => "1 bar".to_string(),
                         _ => format!("{bars} bars"),
                     };
@@ -1573,39 +1922,133 @@ fn chops_card(cx: &mut Context, shared: Arc<Shared>, view: Arc<crate::SongView>)
             })
             .class("whole-song")
             // Raised only while held (playing), like the tiles.
-            .checked(AppData::root.map(|d| d.selected_chop < 0 && d.shared.preview.load(Ordering::Relaxed)));
+            .checked(AppData::shared.map(|s| {
+                s.selected_tile.load(Ordering::Relaxed) == -1 && s.preview.load(Ordering::Relaxed)
+            }));
         }))
         .class("card-title")
         .col_between(Pixels(8.0));
 
-        // Tiles for the chosen length.
-        Binding::new(cx, chop_length_lens(), move |cx, length| {
-            let length = length.get(cx);
-            let indices: Vec<usize> = (0..view.chops.len()).filter(|&i| view.chops[i].bars == length).collect();
-            VStack::new(cx, |cx| {
-                for row in indices.chunks(TILES_PER_ROW) {
-                    HStack::new(cx, |cx| {
-                        for &i in row {
-                            ChopTile::new(cx, shared.clone(), i, &view);
-                        }
-                        // Keep tiles the same width on a short last row.
-                        for _ in row.len()..TILES_PER_ROW {
-                            Element::new(cx).width(Stretch(1.0));
-                        }
-                    })
-                    .col_between(Pixels(8.0))
-                    .height(Pixels(TILE_HEIGHT));
-                }
+        SongWave::new(cx, shared.clone()).width(Stretch(1.0)).height(Pixels(SONG_WAVE_HEIGHT));
+
+        centred(HStack::new(cx, |cx| {
+            Button::new(cx, |cx| cx.emit(AppEvent::ToggleKept), |cx| {
+                Label::new(cx, AppData::shared.map(|s| if s.is_kept() { "Remove" } else { "Keep chop" }))
             })
-            .row_between(Pixels(8.0))
-            .height(Auto);
-            if indices.is_empty() && length == crate::one_shots::ONE_SHOT {
-                Label::new(cx, "No one-shots in what's playing").class("tiles-empty");
+            .class("tool")
+            .toggle_class("disabled", AppData::shared.map(|s| s.selected_tile.load(Ordering::Relaxed) == -1));
+            Button::new(cx, |cx| cx.emit(AppEvent::FixBars), |cx| {
+                Label::new(
+                    cx,
+                    AppData::shared.map(|s| if bar_fix(s) == BarFix::Reset { "Reset bars" } else { "Bar starts here" }),
+                )
+            })
+            .class("tool")
+            .toggle_class("disabled", AppData::shared.map(|s| bar_fix(s) == BarFix::None));
+            Element::new(cx).width(Stretch(1.0));
+            pad_tools(cx);
+        }))
+        .class("tools")
+        .col_between(Pixels(8.0))
+        .height(Pixels(32.0));
+
+        // Tiles for the chosen length, or slices of the selected chop.
+        let version = AppData::shared.map(|s| s.song_view_version.load(Ordering::Relaxed));
+        Binding::new(cx, slice_tiles_lens(), move |cx, slices| {
+            let slices = slices.get(cx);
+            if slices > 0 {
+                slice_grid(cx, shared.clone(), slices);
+                return;
             }
+            let shared = shared.clone();
+            Binding::new(cx, version, move |cx, _| {
+                let shared = shared.clone();
+                Binding::new(cx, chop_length_lens(), move |cx, length| {
+                    let length = length.get(cx);
+                    let Some(view) = shared.view() else { return };
+                    let tiles = view.group(length);
+                    if tiles.is_empty() {
+                        let text = match length {
+                            one_shots::ONE_SHOT => "No one-shots in what's playing",
+                            chops::MINE => "Drag across the waveform to pick a chop, then Keep chop",
+                            _ => "No chops of this length. Drag across the waveform to pick your own",
+                        };
+                        Label::new(cx, text).class("tiles-empty");
+                        return;
+                    }
+                    let shared = shared.clone();
+                    tile_grid(cx, tiles.len(), move |cx, k| {
+                        ChopTile::new(cx, shared.clone(), tiles.start + k, k, &view);
+                    });
+                });
+            });
         });
     })
     .class("card")
-    .height(Auto);
+    .height(Stretch(1.0));
+}
+
+const SONG_WAVE_HEIGHT: f32 = 160.0;
+
+fn slice_tiles_lens() -> impl Lens<Target = usize> {
+    AppData::shared.map(|s| s.slice_tiles.load(Ordering::Relaxed))
+}
+
+/// Slicing, and dragging out everything the pads have.
+fn pad_tools(cx: &mut Context) {
+    HStack::new(cx, |cx| {
+        for (slicing, label) in Slicing::ALL.into_iter().zip(["Unsliced", "1/4", "1/8", "1/16", "Hits"]) {
+            Button::new(cx, move |cx| cx.emit(AppEvent::SetSlicing(slicing)), move |cx| Label::new(cx, label))
+                .checked(AppData::shared.map(move |s| s.effective_slicing() == slicing));
+        }
+    })
+    .class("segmented");
+    for (what, label) in [(Pressed::AllPads, "All pads"), (Pressed::Midi, "MIDI")] {
+        // Dragged, not clicked: a grip instead of a button's outline.
+        PressDrag::new(cx, AppEvent::PressDragOnly(what), move |cx| {
+            Icon::new(cx, ICON_GRIP).hoverable(false);
+            Label::new(cx, label).hoverable(false);
+        })
+        .class("drag-out")
+        .layout_type(LayoutType::Row)
+        .cursor(CursorIcon::Grab)
+        .toggle_class("disabled", AppData::shared.map(|s| {
+            s.pads_version.load(Ordering::Relaxed); // (changes with it)
+            s.pad_set().is_none()
+        }));
+    }
+}
+
+/// `count` tiles in rows, scrolling if there are more than fit.
+fn tile_grid(cx: &mut Context, count: usize, tile: impl Fn(&mut Context, usize) + 'static) {
+    ScrollView::new(cx, 0.0, 0.0, false, true, move |cx| {
+        VStack::new(cx, |cx| {
+            for row in 0..count.div_ceil(TILES_PER_ROW) {
+                HStack::new(cx, |cx| {
+                    for k in row * TILES_PER_ROW..(row + 1) * TILES_PER_ROW {
+                        if k < count {
+                            tile(cx, k);
+                        } else {
+                            // Keep tiles the same width on a short last row.
+                            Element::new(cx).width(Stretch(1.0));
+                        }
+                    }
+                })
+                .col_between(Pixels(8.0))
+                .height(Pixels(TILE_HEIGHT));
+            }
+        })
+        .row_between(Pixels(8.0))
+        .height(Auto);
+    })
+    .class("tiles")
+    .height(Stretch(1.0));
+}
+
+fn slice_grid(cx: &mut Context, shared: Arc<Shared>, count: usize) {
+    tile_grid(cx, count, move |cx, k| {
+        SliceTile::new(cx, shared.clone(), k);
+    });
 }
 
 /// The last action's feedback (export, drag, errors); hidden when there's none.
@@ -1645,10 +2088,23 @@ fn loop_card(cx: &mut Context) {
         .class("card-title")
         .col_between(Pixels(8.0));
         let shared = AppData::shared.get(cx);
-        LoopTile::new(cx, shared).height(Pixels(LOOP_TILE_HEIGHT));
+        LoopTile::new(cx, shared.clone()).height(Pixels(LOOP_TILE_HEIGHT));
+        centred(HStack::new(cx, |cx| {
+            Element::new(cx).width(Stretch(1.0));
+            pad_tools(cx);
+        }))
+        .class("tools")
+        .col_between(Pixels(8.0))
+        .height(Pixels(32.0));
+        Binding::new(cx, slice_tiles_lens(), move |cx, slices| {
+            let slices = slices.get(cx);
+            if slices > 0 {
+                slice_grid(cx, shared.clone(), slices);
+            }
+        });
     })
     .class("card")
-    .height(Auto);
+    .height(slice_tiles_lens().map(|n| if *n > 0 { Stretch(1.0) } else { Auto }));
 }
 
 const LOOP_TILE_HEIGHT: f32 = 152.0;
@@ -1669,7 +2125,7 @@ impl LoopTile {
                             AppData::shared.map(|s| {
                                 let playhead = (s.playhead.load(Ordering::Relaxed) * 4000.0) as i64;
                                 let preview = s.preview.load(Ordering::Relaxed);
-                                (playhead, preview, s.is_up_to_date())
+                                (playhead, preview, s.is_up_to_date(), s.pads_version.load(Ordering::Relaxed))
                             }),
                             |mut h, _| h.needs_redraw(),
                         );
@@ -1712,14 +2168,22 @@ impl View for LoopWave {
             return; // still stretching this one
         }
         let playing = self.shared.preview.load(Ordering::Relaxed);
-        let colour = if playing { vg::Color::rgb(0x1a, 0x1a, 0x1a) } else { vg::Color::rgb(0x8a, 0x8a, 0x8a) };
-        draw_overview(canvas, b, &overview, colour);
-
+        draw_overview(canvas, b, &overview, if playing { INK } else { GREY });
+        let mut line = |at: f32, width: f32, colour: vg::Color| {
+            let mut path = vg::Path::new();
+            path.rect(b.x + b.w * at - width / 2.0, b.y, width, b.h);
+            canvas.fill_path(&path, &vg::Paint::color(colour));
+        };
+        if let Some(set) = self.shared.pad_set() {
+            if let Some(slices) = &set.slices {
+                for &cut in slices.starts.iter().skip(1) {
+                    line(cut as f32 / slices.frames.max(1) as f32, 1.0, PLAYHEAD);
+                }
+            }
+        }
         let p = self.shared.playhead.load(Ordering::Relaxed);
-        if playing && (0.0..=1.0).contains(&p) {
-            let mut line = vg::Path::new();
-            line.rect(b.x + b.w * p - 1.0, b.y, 2.0, b.h);
-            canvas.fill_path(&line, &vg::Paint::color(vg::Color::rgb(0x00, 0x5b, 0xd3)));
+        if (0.0..=1.0).contains(&p) {
+            line(p, 2.0, PLAYHEAD);
         }
     }
 }
@@ -1729,22 +2193,39 @@ fn wave_frame(cx: &mut Context, content: impl FnOnce(&mut Context)) {
     VStack::new(cx, content).class("wave-frame").height(Stretch(1.0)).hoverable(false);
 }
 
-/// The waveform as one filled outline (top edge left to right, bottom edge
-/// back), scaled to the overview's peak: one path per tile instead of a
-/// rectangle per pixel column. At most one point per overview entry.
+/// A tile's waveform, scaled to its own peak.
 fn draw_overview(canvas: &mut Canvas, b: BoundingBox, overview: &[(f32, f32)], colour: vg::Color) {
-    let peak = overview.iter().fold(0.0f32, |m, &(lo, hi)| m.max(-lo).max(hi)).max(1e-4);
+    let peak = overview.iter().fold(1e-4f32, |m, &(lo, hi)| m.max(-lo).max(hi));
+    draw_peaks(canvas, b, overview, (0.0, overview.len() as f64), peak, colour);
+}
+
+/// Entries `range` of `peaks` across `b` as one filled outline (top edge
+/// left to right, bottom edge back): one path instead of a rectangle per
+/// pixel column. `loudest` reaches the top.
+pub(crate) fn draw_peaks(
+    canvas: &mut Canvas,
+    b: BoundingBox,
+    peaks: &[(f32, f32)],
+    range: (f64, f64),
+    loudest: f32,
+    colour: vg::Color,
+) {
+    let span = range.1 - range.0;
+    if peaks.is_empty() || span <= 0.0 || b.w < 1.0 {
+        return;
+    }
     let mid = b.y + b.h / 2.0;
     let half = b.h / 2.0 - 1.0;
-    let columns = (b.w.max(1.0) as usize).min(overview.len()).max(1);
+    let columns = (b.w as usize).min(span.ceil() as usize).max(1);
     let step = b.w / columns as f32;
+    let entry = |col: usize| ((range.0 + span * col as f64 / columns as f64).max(0.0) as usize).min(peaks.len());
     let edges: Vec<(f32, f32, f32)> = (0..columns)
         .map(|col| {
-            let i0 = col * overview.len() / columns;
-            let i1 = ((col + 1) * overview.len() / columns).max(i0 + 1).min(overview.len());
-            let (lo, hi) = overview[i0..i1].iter().fold((0.0f32, 0.0f32), |(lo, hi), &(a, z)| (lo.min(a), hi.max(z)));
+            let i0 = entry(col).min(peaks.len() - 1);
+            let i1 = entry(col + 1).max(i0 + 1);
+            let (lo, hi) = peaks[i0..i1].iter().fold((0.0f32, 0.0f32), |(lo, hi), &(a, z)| (lo.min(a), hi.max(z)));
             // At least a hairline where it's silent.
-            let (top, bottom) = (mid - hi / peak * half, mid - lo / peak * half);
+            let (top, bottom) = (mid - hi / loudest * half, mid - lo / loudest * half);
             let pad = ((1.0 - (bottom - top)) / 2.0).max(0.0);
             (b.x + (col as f32 + 0.5) * step, top - pad, bottom + pad)
         })
@@ -1764,21 +2245,20 @@ fn draw_overview(canvas: &mut Canvas, b: BoundingBox, overview: &[(f32, f32)], c
     canvas.fill_path(&path, &vg::Paint::color(colour));
 }
 
-/// Whether chop tile `index` is playing: held with the mouse, or its MIDI pad
-/// is down. Only then does it look selected.
-fn tile_playing(d: &AppData, index: usize) -> bool {
-    (d.selected_chop == index as i64 && d.shared.preview.load(Ordering::Relaxed))
-        || (index < 64 && d.shared.pads_down.load(Ordering::Relaxed) >> index & 1 == 1)
+/// Pad `pad` is held (by MIDI, or its slice tile with the mouse).
+fn pad_down(shared: &Shared, pad: usize) -> bool {
+    pad < 64 && shared.pads_down.load(Ordering::Relaxed) >> pad & 1 == 1
 }
 
-/// 1-based position of chop `index` among chops of the same length.
-fn chop_number(chops: &[crate::chops::Chop], index: usize) -> usize {
-    let bars = chops[index].bars;
-    chops[..index].iter().filter(|c| c.bars == bars).count() + 1
+/// Whether chop tile `index` (on pad `pad`) is playing: held with the mouse,
+/// or its MIDI pad is down. Only then does it look selected.
+fn tile_playing(shared: &Shared, index: usize, pad: usize) -> bool {
+    (shared.selected_tile.load(Ordering::Relaxed) == index as i64 && shared.preview.load(Ordering::Relaxed))
+        || pad_down(shared, pad)
 }
 
-const TILES_PER_ROW: usize = 5;
-const TILE_HEIGHT: f32 = 96.0;
+const TILES_PER_ROW: usize = 8;
+const TILE_HEIGHT: f32 = 80.0;
 
 /// One chop: its waveform and a label. Click to audition, press and drag
 /// to drag its WAV into Ableton.
@@ -1788,38 +2268,38 @@ struct ChopTile {
 }
 
 impl ChopTile {
+    /// The tile of chop `index`, played by pad `pad`.
     fn new<'a>(
         cx: &'a mut Context,
         shared: Arc<Shared>,
         index: usize,
+        pad: usize,
         view: &crate::SongView,
     ) -> Handle<'a, Self> {
         let chop = &view.chops[index];
-        let label = if chop.bars == crate::one_shots::ONE_SHOT {
+        let label = if chop.bars == one_shots::ONE_SHOT {
             // Where it is in the song, "1:23".
             let secs = chop.start / view.sample_rate.max(1) as usize;
             format!("{}:{:02}", secs / 60, secs % 60)
         } else {
-            format!("Bar {}", chop.first_bar + 1)
+            format!("Bar {}", chop.position())
         };
         Self { index, hold: Hold::default() }
             .build(cx, move |cx| {
                 wave_frame(cx, |cx| {
-                    ChopWave::new(cx, shared, index)
+                    ChopWave { shared, index, pad }
+                        .build(cx, |_| {})
                         .hoverable(false)
                         // Redraw when this tile's playhead moves (only the
-                        // selected tile shows one, so the rest don't follow
-                        // the playhead), when it's (de)selected, or when the
+                        // playing tile shows one, so the rest don't follow
+                        // the playhead), when it starts or stops, or when the
                         // stem switches change its waveform. Atomics only.
                         .bind(
-                            AppData::root.map(move |d| {
-                                let selected = tile_playing(d, index);
-                                let playhead = if selected {
-                                    (d.shared.playhead.load(Ordering::Relaxed) * 4000.0) as i64
-                                } else {
-                                    -1
-                                };
-                                (selected, playhead, d.shared.stem_switches.load(Ordering::Relaxed))
+                            AppData::shared.map(move |s| {
+                                let playing = tile_playing(s, index, pad);
+                                let playhead =
+                                    if playing { (s.playhead.load(Ordering::Relaxed) * 1e5) as i64 } else { -1 };
+                                (playing, playhead, s.stem_switches.load(Ordering::Relaxed))
                             }),
                             |mut h, _| h.needs_redraw(),
                         );
@@ -1827,9 +2307,13 @@ impl ChopTile {
                 Label::new(cx, &label).text_wrap(false).height(Pixels(16.0)).hoverable(false);
             })
             .width(Stretch(1.0))
-            // Highlighted only while it's held and playing; the choice is
-            // still remembered (for the export button) without showing.
-            .checked(AppData::root.map(move |d| tile_playing(d, index)))
+            // Dark only while it's held and playing; a thin ring marks the
+            // one the waveform and the buttons under it are about.
+            .checked(AppData::shared.map(move |s| tile_playing(s, index, pad)))
+            .toggle_class(
+                "current",
+                AppData::shared.map(move |s| s.selected_tile.load(Ordering::Relaxed) == index as i64),
+            )
     }
 }
 
@@ -1847,12 +2331,7 @@ impl View for ChopTile {
 struct ChopWave {
     shared: Arc<Shared>,
     index: usize,
-}
-
-impl ChopWave {
-    fn new(cx: &mut Context, shared: Arc<Shared>, index: usize) -> Handle<'_, Self> {
-        Self { shared, index }.build(cx, |_| {})
-    }
+    pad: usize,
 }
 
 impl View for ChopWave {
@@ -1865,45 +2344,89 @@ impl View for ChopWave {
         if b.w <= 1.0 || b.h <= 1.0 {
             return;
         }
-        let Some(view) = self.shared.song_view.locked().clone() else { return };
+        let Some(view) = self.shared.view() else { return };
+        let Some(chop) = view.chops.get(self.index) else { return };
         // With some stems off, show the waveform of what's actually playing.
-        let (mask, selected) = {
-            let sel = self.shared.selection.locked();
-            (sel.stem_mask, sel.chop.as_ref().map(|c| c.index))
-        };
-        let mixed = if mask != ALL_STEMS { self.shared.mixed_chop_overviews(mask) } else { None };
-        let overview = match &mixed {
-            Some(m) => m.get(self.index),
-            None => view.chop_overviews.get(self.index),
-        };
-        let (Some(chop), Some(overview)) = (view.chops.get(self.index), overview) else {
-            return;
-        };
-        if overview.is_empty() {
+        let mask = self.shared.selection.locked().stem_mask;
+        let mixed = if mask != ALL_STEMS { self.shared.mixed_peaks(mask) } else { None };
+        let peaks: &[(f32, f32)] = mixed.as_ref().map_or(&view.peaks[..], |m| &m[..]);
+        let end = chop.end.div_ceil(PEAK_FRAMES).min(peaks.len());
+        let Some(peaks) = peaks.get(chop.start / PEAK_FRAMES..end).filter(|p| !p.is_empty()) else { return };
+        let playing = tile_playing(&self.shared, self.index, self.pad);
+        draw_overview(canvas, b, peaks, if playing { INK } else { GREY });
+        let frames = view.frames.max(1) as f32;
+        draw_playhead(canvas, b, &self.shared, playing, (chop.start as f32 / frames, chop.end as f32 / frames));
+    }
+}
+
+/// Where the preview is in a tile that covers `span` of the file (0..1).
+fn draw_playhead(canvas: &mut Canvas, b: BoundingBox, shared: &Shared, playing: bool, (a, z): (f32, f32)) {
+    let p = shared.playhead.load(Ordering::Relaxed);
+    if playing && z > a && (a..=z).contains(&p) {
+        let mut line = vg::Path::new();
+        line.rect(b.x + b.w * (p - a) / (z - a) - 1.0, b.y, 2.0, b.h);
+        canvas.fill_path(&line, &vg::Paint::color(PLAYHEAD));
+    }
+}
+
+/// One slice of the selected chop: press to play it like its pad, drag to
+/// take its WAV out.
+struct SliceTile {
+    pad: usize,
+    hold: Hold,
+}
+
+impl SliceTile {
+    fn new(cx: &mut Context, shared: Arc<Shared>, pad: usize) -> Handle<'_, Self> {
+        Self { pad, hold: Hold::default() }
+            .build(cx, move |cx| {
+                wave_frame(cx, |cx| {
+                    SliceWave { shared, pad }.build(cx, |_| {}).hoverable(false).bind(
+                        AppData::shared.map(move |s| {
+                            let playing = pad_down(s, pad);
+                            let playhead = if playing { (s.playhead.load(Ordering::Relaxed) * 1e5) as i64 } else { -1 };
+                            (playing, playhead, s.pads_version.load(Ordering::Relaxed))
+                        }),
+                        |mut h, _| h.needs_redraw(),
+                    );
+                });
+                Label::new(cx, &(pad + 1).to_string()).text_wrap(false).height(Pixels(16.0)).hoverable(false);
+            })
+            .width(Stretch(1.0))
+            .checked(AppData::shared.map(move |s| pad_down(s, pad)))
+    }
+}
+
+impl View for SliceTile {
+    fn element(&self) -> Option<&'static str> {
+        Some("chop-tile")
+    }
+
+    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        self.hold.event(cx, event, AppEvent::PressSlice(self.pad));
+    }
+}
+
+struct SliceWave {
+    shared: Arc<Shared>,
+    pad: usize,
+}
+
+impl View for SliceWave {
+    fn element(&self) -> Option<&'static str> {
+        Some("chop-wave")
+    }
+
+    fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
+        let b = cx.bounds();
+        let Some(set) = self.shared.pad_set() else { return };
+        let (Some(overview), Some(clip)) = (set.overviews.get(self.pad), set.clips.get(self.pad)) else { return };
+        if b.w <= 1.0 || b.h <= 1.0 || overview.is_empty() {
             return;
         }
-
-        // The chop being held (playing) in the accent colour, others grey.
-        let held = (selected == Some(self.index) && self.shared.preview.load(Ordering::Relaxed))
-            || (self.index < 64 && self.shared.pads_down.load(Ordering::Relaxed) >> self.index & 1 == 1);
-        let colour = if held {
-            vg::Color::rgb(0x1a, 0x1a, 0x1a)
-        } else {
-            vg::Color::rgb(0x8a, 0x8a, 0x8a)
-        };
-        draw_overview(canvas, b, overview, colour);
-
-        // Playhead, if this chop is the one previewing.
-        let p = self.shared.playhead.load(Ordering::Relaxed);
-        if held && p >= 0.0 && view.frames > 0 {
-            let (a, z) = (chop.start as f32 / view.frames as f32, chop.end as f32 / view.frames as f32);
-            if z > a && (a..=z).contains(&p) {
-                let x = b.x + b.w * (p - a) / (z - a);
-                let mut line = vg::Path::new();
-                line.rect(x - 1.0, b.y, 2.0, b.h);
-                canvas.fill_path(&line, &vg::Paint::color(vg::Color::rgb(0x00, 0x5b, 0xd3)));
-            }
-        }
+        let playing = pad_down(&self.shared, self.pad);
+        draw_overview(canvas, b, overview, if playing { INK } else { GREY });
+        draw_playhead(canvas, b, &self.shared, playing, clip.span.unwrap_or((0.0, 1.0)));
     }
 }
 

@@ -17,21 +17,27 @@ pub mod library;
 #[macro_use]
 pub mod log;
 mod editor;
+mod wave;
 mod logo;
 pub mod loops;
+pub mod midi;
 pub mod one_shots;
 pub mod safety;
+pub mod slices;
 pub mod stems;
 pub mod update;
 
-use library::Library;
+use library::{Library, SongEdits};
 use loops::{LoopAsset, Pitch, RenderedLoop};
+use slices::Slicing;
 
 /// Wait this long after the tempo stops changing before re-stretching, so
 /// dragging the tempo in Ableton doesn't queue up dozens of renders.
 const RENDER_DEBOUNCE_SECS: f32 = 0.15;
 /// Fade time for the preview on/off switch, to avoid clicks.
 const PREVIEW_FADE_SECS: f32 = 0.01;
+/// Fade-in of a pad hit: just enough not to click, so a drum keeps its attack.
+const PAD_ATTACK_SECS: f32 = 0.001;
 
 /// Transport info the audio thread writes and the GUI reads.
 ///
@@ -90,12 +96,16 @@ pub enum StemState {
 
 #[derive(Clone, PartialEq)]
 pub struct ChopSel {
-    /// Index in the song's chop list.
+    /// Index in the song's chop list, or `NO_TILE`.
     pub index: usize,
     /// Number shown to the user, counted within chops of the same length.
     pub number: usize,
     pub chop: chops::Chop,
 }
+
+/// `ChopSel::index` of a chop that isn't in the song's list (picked in the
+/// waveform and not kept).
+pub const NO_TILE: usize = usize::MAX;
 
 impl Selection {
     fn builtin() -> Self {
@@ -144,26 +154,132 @@ impl Source {
     }
 }
 
-/// The selected song, analysed: a waveform overview and suggested chops.
+/// The selected song, analysed: its waveform, beats and bars, and chops.
+#[derive(Clone)]
 pub struct SongView {
     pub key: String,
     pub bpm: f32,
     pub frames: usize,
     pub sample_rate: u32,
-    /// (min, max) of the mono signal in `OVERVIEW_POINTS` equal slices.
-    pub overview: Vec<(f32, f32)>,
+    /// (min, max) of the mono signal for every `PEAK_FRAMES` frames.
+    pub peaks: Arc<Vec<(f32, f32)>>,
+    /// Frames where beats and bars start.
+    pub beats: Vec<usize>,
     pub bar_starts: Vec<usize>,
-    /// Bar-aligned chops, then the one-shots (`bars == one_shots::ONE_SHOT`).
+    /// Where the user said bars start, as this was analysed.
+    pub bar_fixes: Vec<usize>,
+    /// Bar-aligned chops, then the one-shots (`bars == one_shots::ONE_SHOT`),
+    /// then the user's own (`bars == chops::MINE`).
     pub chops: Vec<chops::Chop>,
-    /// (min, max) waveform of each chop in `CHOP_OVERVIEW_POINTS` slices.
-    pub chop_overviews: Vec<Vec<(f32, f32)>>,
     /// Stem mask of the audio the one-shots were found in: they follow the
     /// stem switches (solo the horns and their blasts are one-shots).
     pub one_shot_mask: u8,
 }
 
+impl SongView {
+    /// The range of `chops` in group `bars` (1, 2, 4, one-shots, mine).
+    pub fn group(&self, bars: usize) -> std::ops::Range<usize> {
+        let start = self.chops.iter().position(|c| c.bars == bars).unwrap_or(0);
+        start..start + self.chops[start..].iter().take_while(|c| c.bars == bars).count()
+    }
+
+    /// The selection of `chop`: with its tile, if it has one.
+    fn select(&self, chop: chops::Chop) -> ChopSel {
+        let group = self.group(chop.bars);
+        match self.chops[group.clone()].iter().position(|c| (c.start, c.end) == (chop.start, chop.end)) {
+            Some(i) => ChopSel { index: group.start + i, number: i + 1, chop: self.chops[group.start + i].clone() },
+            None => ChopSel { index: NO_TILE, number: 0, chop },
+        }
+    }
+
+    /// A chop from `start` to `end`, picked by the user.
+    fn picked(&self, start: usize, end: usize) -> chops::Chop {
+        chops::picked(&self.beats, &self.bar_starts, start, end.min(self.frames), self.sample_rate, self.bpm)
+    }
+
+    /// Replaces the user's chops (last in the list) with those in `edits`.
+    fn set_mine(&mut self, edits: &SongEdits) {
+        self.chops.retain(|c| c.bars != chops::MINE);
+        for &(start, end) in &edits.chops {
+            if start < end && end <= self.frames {
+                let chop = self.picked(start, end);
+                self.chops.push(chop);
+            }
+        }
+    }
+
+    /// The range picked by dragging from `anchor` to `to`, in order: on the
+    /// beat and at least one beat long, or `free` of the beats and at least
+    /// 50 ms.
+    pub fn range(&self, anchor: usize, to: usize, free: bool) -> (usize, usize) {
+        let to = to.min(self.frames);
+        if free || self.beats.len() < 2 {
+            let min = self.sample_rate as usize / 20;
+            return match to >= anchor {
+                true => (anchor, to.max(anchor + min).min(self.frames)),
+                false => (to.min(anchor.saturating_sub(min)), anchor),
+            };
+        }
+        let half_beat = 30.0 / self.bpm.max(1.0) * self.sample_rate as f32;
+        let snapped = self.snap(to);
+        if snapped.abs_diff(anchor) as f32 >= half_beat {
+            return (anchor.min(snapped), anchor.max(snapped));
+        }
+        // Back at the start: one beat, on the side the pointer is.
+        let i = chops::nearest(&self.beats, anchor).unwrap_or(0);
+        match (self.beats.get(i + 1), i.checked_sub(1).map(|j| self.beats[j])) {
+            (Some(&next), _) if to >= anchor => (anchor, next),
+            (_, Some(previous)) => (previous, anchor),
+            (Some(&next), None) => (anchor, next),
+            (None, None) => (anchor, self.frames),
+        }
+    }
+
+    /// `range` moved so that it starts at (the beat nearest to) `start`,
+    /// keeping its number of beats.
+    pub fn moved(&self, (from, to): (usize, usize), start: usize, free: bool) -> (usize, usize) {
+        let near = |x: usize| chops::nearest(&self.beats, x);
+        let on_beats = near(from).zip(near(to)).filter(|&(a, b)| b > a && self.beats[a] == from && self.beats[b] == to);
+        match (on_beats, near(start)) {
+            (Some((a, b)), Some(i)) if !free => {
+                let i = i.min(self.beats.len() - 1 - (b - a));
+                (self.beats[i], self.beats[i + b - a])
+            }
+            _ => {
+                let start = if free { start } else { self.snap(start) };
+                let start = start.min(self.frames.saturating_sub(to - from));
+                (start, start + (to - from))
+            }
+        }
+    }
+
+    /// Frame of the beat nearest to `frame`.
+    pub fn snap(&self, frame: usize) -> usize {
+        chops::nearest(&self.beats, frame).map_or(frame, |i| self.beats[i])
+    }
+
+    /// The `bars` bars from the bar `frame` is in: the suggested chop there
+    /// if there is one, else one made for it.
+    pub fn bars_at(&self, frame: usize, bars: usize) -> Option<chops::Chop> {
+        let bar = self.bar_starts.partition_point(|&b| b <= frame).saturating_sub(1);
+        let start = *self.bar_starts.get(bar)?;
+        if let Some(c) = self.chops.iter().find(|c| c.bars == bars && c.start == start) {
+            return Some(c.clone());
+        }
+        let beat = chops::nearest(&self.beats, start)?;
+        // Fewer at the very end of the song.
+        let end = self.beats.get(beat + bars * 4).or(self.beats.last()).copied()?;
+        (end > start).then(|| self.picked(start, end))
+    }
+}
+
+/// Frames per entry of `SongView::peaks`: fine enough to draw a short
+/// one-shot, or a beat across the window.
+pub const PEAK_FRAMES: usize = 64;
+
 const OVERVIEW_POINTS: usize = 1200;
-const CHOP_OVERVIEW_POINTS: usize = 200;
+/// Points in a slice tile's waveform.
+const SLICE_OVERVIEW_POINTS: usize = 200;
 
 /// (min, max) of the mono mix of interleaved stereo `x` in `points` equal
 /// slices, without building the mono signal first. Same values as
@@ -181,40 +297,36 @@ fn min_max_overview_stereo(x: &[f32], points: usize) -> Vec<(f32, f32)> {
         .collect()
 }
 
-/// Like `min_max_overview_stereo` over the sum of the stems in `mask`,
-/// frames `start..end`, without mixing them into a buffer first.
-fn min_max_overview_mixed(stems: &stems::Stems, mask: u8, start: usize, end: usize, points: usize) -> Vec<(f32, f32)> {
+/// `SongView::peaks` of the sum of the stems in `mask`, without mixing them
+/// into a buffer first.
+fn mixed_peaks(stems: &stems::Stems, mask: u8) -> Vec<(f32, f32)> {
     let frames = stems.stems[0].len() / 2;
-    let (start, end) = (start.min(frames), end.min(frames));
     let on: Vec<&[f32]> = (0..4).filter(|i| mask & (1 << i) != 0).map(|i| &stems.stems[i][..]).collect();
-    let bucket = (end - start).div_ceil(points).max(1);
-    let mut out = Vec::with_capacity(points);
-    let mut f = start;
-    while f < end {
-        let stop = (f + bucket).min(end);
-        let (mut lo, mut hi) = (0.0f32, 0.0f32);
-        for g in f..stop {
-            let (mut l, mut r) = (0.0f32, 0.0f32);
-            for s in &on {
-                l += s[g * 2];
-                r += s[g * 2 + 1];
+    let blocks: Vec<usize> = (0..frames.div_ceil(PEAK_FRAMES * 4096)).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let parts = library::parallel_map(&blocks, threads, |&b| {
+        let end = ((b + 1) * PEAK_FRAMES * 4096).min(frames);
+        let mut out = Vec::with_capacity(4096);
+        let mut f = b * PEAK_FRAMES * 4096;
+        while f < end {
+            let stop = (f + PEAK_FRAMES).min(end);
+            let (mut lo, mut hi) = (0.0f32, 0.0f32);
+            for g in f..stop {
+                let v = on.iter().map(|s| s[g * 2] + s[g * 2 + 1]).sum::<f32>() * 0.5;
+                lo = lo.min(v);
+                hi = hi.max(v);
             }
-            let v = (l + r) * 0.5;
-            lo = lo.min(v);
-            hi = hi.max(v);
+            out.push((lo, hi));
+            f = stop;
         }
-        out.push((lo, hi));
-        f = stop;
-    }
-    out
+        Some(out)
+    });
+    parts.concat()
 }
 
-/// (min, max) of `x` in `points` equal slices.
-fn min_max_overview(x: &[f32], points: usize) -> Vec<(f32, f32)> {
-    let bucket = x.len().div_ceil(points).max(1);
-    x.chunks(bucket)
-        .map(|c| c.iter().fold((0.0f32, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v))))
-        .collect()
+/// (min, max) of every `bucket` samples of `x`.
+fn peaks_of(x: &[f32], bucket: usize) -> Vec<(f32, f32)> {
+    x.chunks(bucket).map(|c| c.iter().fold((0.0f32, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)))).collect()
 }
 /// Files at least this long (and not whole-bar loops) get chop analysis.
 pub const SONG_MIN_SECS: f32 = 20.0;
@@ -249,9 +361,32 @@ pub struct Shared {
     pads_sig: Mutex<String>,
     to_audio_pads: Mutex<rtrb::Producer<Arc<PadSet>>>,
     pad_garbage: Mutex<rtrb::Consumer<Arc<PadSet>>>,
-    /// Bit i set: the chop tile with `song_view.chops` index i has its pad
-    /// held (tiles past 63 don't light up).
+    /// Bit k set: pad k (the k-th tile shown) is held. Tiles past 63 don't
+    /// light up.
     pub pads_down: AtomicU64,
+    /// The set the pads have, for the window (slice tiles, dragging them
+    /// all out). `None` while one is being rendered.
+    pad_set: Mutex<Option<Arc<PadSet>>>,
+    /// Slice tiles to show: 0 when nothing is being sliced. Stays while the
+    /// slices are being cut again, so the tiles don't flicker.
+    pub slice_tiles: AtomicUsize,
+    /// The part of the song the waveform shows: (song key, first frame, last
+    /// frame). Here so closing the window or a new analysis doesn't undo it.
+    wave_range: Mutex<(String, f64, f64)>,
+    /// Bumped when `pad_set` changes.
+    pub pads_version: AtomicU64,
+    /// What the pads stand for, whatever the tempo: when it changes, what
+    /// was played on them no longer applies.
+    pads_meaning: Mutex<String>,
+    /// How the selected chop is sliced across the pads (`Slicing::index`).
+    slicing: AtomicUsize,
+    /// What was last played on the pads.
+    pub played: midi::Played,
+    /// A slice tile pressed in the window, for the audio thread to play as
+    /// if its pad was hit: press count << 8 | pad...
+    gui_press: AtomicU64,
+    /// ...and the count of the press that was let go of.
+    gui_release: AtomicU64,
     /// The audio thread hit a bug and went silent (see `process`). The GUI
     /// says so; re-initialising the plugin clears it.
     pub audio_fault: AtomicBool,
@@ -260,8 +395,15 @@ pub struct Shared {
     /// The session state currently in effect (last restored or saved). When
     /// `session` differs, the host has loaded new state that needs applying.
     applied_session: Mutex<SessionState>,
-    /// A chop to re-select once the restored song has been analysed.
-    restore_chop: Mutex<Option<(String, usize, usize)>>,
+    /// A chop to re-select once the restored song has been analysed (true:
+    /// one the user picked in the waveform).
+    restore_chop: Mutex<Option<(String, usize, usize, bool)>>,
+    /// The user's chops and bar fixes for a song, by key. Saved with the set
+    /// too, so its pads don't change when they're edited in another set.
+    edits: Mutex<(String, SongEdits)>,
+    /// Tile of the selection: its index in `song_view.chops`, -1 for the
+    /// whole file, -2 for a chop without a tile.
+    pub selected_tile: std::sync::atomic::AtomicI64,
     /// Gain that plays the selected sample at a matched loudness (1.0 if
     /// unknown). Previews only; exports are untouched.
     pub preview_gain: AtomicF32,
@@ -270,6 +412,8 @@ pub struct Shared {
     /// Transpose (semitones) and Detune (cents) applied to every render.
     transpose: AtomicI32,
     detune: AtomicI32,
+    /// Match the tempo by changing speed (see `Pitch::repitch`).
+    repitch: AtomicBool,
     /// Chop length (bars) shown in the chop grid. Kept here so it survives
     /// closing the window.
     pub chop_length: AtomicUsize,
@@ -278,8 +422,8 @@ pub struct Shared {
     pub stem_switches: AtomicU8,
     /// Separated stems of the selected song, by key.
     stems: Mutex<Option<(String, Arc<stems::Stems>)>>,
-    /// Chop waveforms mixed from stems: (song key, mask, overviews).
-    mixed_overviews: Mutex<Option<(String, u8, Arc<Vec<Vec<(f32, f32)>>>)>>,
+    /// The song's waveform mixed from stems: (song key, mask, peaks).
+    mixed_peaks: Mutex<Option<(String, u8, Arc<Vec<(f32, f32)>>)>>,
     /// Separation status for `stem_state.0` (a song key).
     pub stem_state: Mutex<(String, StemState)>,
     /// 0..1 while splitting.
@@ -316,27 +460,34 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// Allocates an id for a new render request. Realtime-safe.
-    /// Makes sure the audio thread has pads for what's selected: the chop
-    /// tiles of the shown length at the host tempo (rendered here, on a
-    /// background thread, in parallel), or "play the current clip" for a
-    /// loop or short sample. Cheap when nothing changed.
+    /// Makes sure the audio thread has pads for what's selected, at the host
+    /// tempo (rendered here, on a background thread, in parallel): the
+    /// selected chop's slices if it's being sliced, else the chop tiles
+    /// shown, or "play the current clip" for a loop or short sample. Cheap
+    /// when nothing changed.
     pub fn refresh_pads(self: &Arc<Self>) {
         let tempo = self.transport.tempo.load(Ordering::Relaxed);
         let selection = self.selection.locked().clone();
         let length = self.chop_length.load(Ordering::Relaxed);
         let view = self.song_view.locked().clone().filter(|v| v.key == selection.key);
-        let sig = match &view {
-            Some(v) if tempo > 0.0 => format!(
-                "{}|{}|{}|{length}|{tempo}|{}|{}|{:?}",
-                v.key,
-                v.bpm,
-                self.song_view_version.load(Ordering::Relaxed),
-                selection.stem_mask,
-                self.host_rate.load(Ordering::Relaxed),
-                self.pitch()
-            ),
+        let slicing = self.slicing_of(&selection);
+        let tiles = view.as_ref().map(|v| v.group(length));
+        let meaning = match (&view, &tiles) {
+            _ if slicing != Slicing::Off => {
+                let chop = selection.chop.as_ref().map(|c| (c.chop.start, c.chop.end));
+                format!("{}|{}|{chop:?}|{slicing:?}", selection.key, selection.bpm)
+            }
+            (Some(v), Some(tiles)) => {
+                let spans: Vec<_> = v.chops[tiles.clone()].iter().map(|c| (c.start, c.end)).collect();
+                format!("{}|{}|{spans:?}", v.key, v.bpm)
+            }
             _ => "current".to_string(),
+        };
+        let sig = if meaning == "current" || tempo <= 0.0 {
+            "current".to_string()
+        } else {
+            let rate = self.host_rate.load(Ordering::Relaxed);
+            format!("{meaning}|{}|{rate}|{tempo}|{:?}", selection.stem_mask, self.pitch())
         };
         {
             let mut built = self.pads_sig.locked();
@@ -345,55 +496,375 @@ impl Shared {
             }
             *built = sig.clone();
         }
-        let send = |set: PadSet| {
-            while self.pad_garbage.locked().pop().is_ok() {}
-            let _ = self.to_audio_pads.locked().push(Arc::new(set));
-        };
-        let Some(view) = view.filter(|_| tempo > 0.0) else {
-            send(PadSet { clips: Vec::new(), chop_indices: Vec::new(), play_current: true, gain: 1.0 });
+        if slicing == Slicing::Off {
+            self.slice_tiles.store(0, Ordering::Relaxed);
+        }
+        {
+            let mut old = self.pads_meaning.locked();
+            if *old != meaning {
+                *old = meaning;
+                self.played.clear();
+            }
+        }
+        if sig == "current" {
+            self.send_pads(PadSet { play_current: true, ..PadSet::default() });
             return;
-        };
-        // Silence the old song's pads at once, then render this one's.
-        send(PadSet { clips: Vec::new(), chop_indices: Vec::new(), play_current: false, gain: 1.0 });
+        }
+        // Silence the old pads at once, then render the new ones.
+        self.send_pads(PadSet::default());
         let shared = self.clone();
         crate::safety::spawn("tempo-sampler-pads", move || {
-            let Ok(src) = shared.source(&selection) else { return };
-            let indices: Vec<usize> = (0..view.chops.len()).filter(|&i| view.chops[i].bars == length).collect();
-            let total = view.frames.max(1) as f32;
-            let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-            let rendered = library::parallel_map(&indices, threads, |&i| {
-                let chop = view.chops[i].clone();
-                let number = indices.iter().position(|&j| j == i).unwrap_or(0) + 1;
-                let mut sel = selection.clone();
-                sel.chop = Some(ChopSel { index: i, number, chop: chop.clone() });
-                let asset = shared.make_asset(&sel, &src).ok()?;
-                let mut r = shared.at_host_rate(asset.stretch_to(tempo));
-                r.span = Some((chop.start as f32 / total, chop.end as f32 / total));
-                Some((i, Arc::new(r)))
-            });
-            if *shared.pads_sig.locked() != sig {
-                return; // superseded while rendering
+            let set = match (slicing, &view) {
+                (Slicing::Off, Some(view)) => shared.chop_pads(&selection, view, tiles.unwrap_or_default(), tempo),
+                (Slicing::Off, None) => None,
+                _ => shared.slice_pads(&selection, slicing, tempo),
+            };
+            let set = set.unwrap_or(PadSet { play_current: view.is_none(), ..PadSet::default() });
+            let built = shared.pads_sig.locked();
+            if *built == sig {
+                shared.send_pads(set); // else superseded while rendering
             }
-            let (chop_indices, clips) = rendered.into_iter().unzip();
-            while shared.pad_garbage.locked().pop().is_ok() {}
-            let _ = shared
-                .to_audio_pads
-                
-                .locked()
-                .push(Arc::new(PadSet {
-                    clips,
-                    chop_indices,
-                    play_current: false,
-                    gain: shared.loudness_gain(&selection.key),
-                }));
         });
+    }
+
+    fn send_pads(&self, set: PadSet) {
+        while self.pad_garbage.locked().pop().is_ok() {}
+        if set.slices.is_some() {
+            self.slice_tiles.store(set.clips.len(), Ordering::Relaxed);
+        }
+        let set = Arc::new(set);
+        *self.pad_set.locked() = (!set.clips.is_empty()).then(|| set.clone());
+        self.pads_version.fetch_add(1, Ordering::Relaxed);
+        let _ = self.to_audio_pads.locked().push(set);
+    }
+
+    /// The set the pads have, unless it's still being rendered (or they
+    /// just play the current clip).
+    pub fn pad_set(&self) -> Option<Arc<PadSet>> {
+        self.pad_set.locked().clone()
+    }
+
+    /// Pads that play the chop tiles `tiles` of `view`.
+    fn chop_pads(&self, selection: &Selection, view: &SongView, tiles: std::ops::Range<usize>, tempo: f32) -> Option<PadSet> {
+        let src = self.source(selection).ok()?;
+        let total = view.frames.max(1) as f32;
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let indices: Vec<usize> = tiles.clone().collect();
+        let clips = library::parallel_map(&indices, threads, |&i| {
+            let chop = view.chops[i].clone();
+            let mut sel = selection.clone();
+            sel.chop = Some(ChopSel { index: i, number: i - tiles.start + 1, chop: chop.clone() });
+            // Never dropped: pad k has to stay tile k.
+            let clip = self.make_asset(&sel, &src).map(|asset| {
+                let mut r = self.at_host_rate(asset.stretch_to(tempo));
+                r.span = Some((chop.start as f32 / total, chop.end as f32 / total));
+                Arc::new(r)
+            });
+            Some(clip)
+        });
+        let clips: Vec<Arc<RenderedLoop>> = clips.into_iter().collect::<Result<_, _>>().ok()?;
+        let first = view.chops.get(tiles.start)?;
+        let what = match first.bars {
+            one_shots::ONE_SHOT => "one shots".to_string(),
+            chops::MINE => "my chops".to_string(),
+            1 => "1 bar chops".to_string(),
+            n => format!("{n} bar chops"),
+        };
+        let names = tiles
+            .map(|i| match view.chops[i].bars {
+                one_shots::ONE_SHOT => "one shot".to_string(),
+                _ => format!("bar {}", view.chops[i].position()),
+            })
+            .collect();
+        Some(PadSet {
+            folder: format!("{} - {what}{}", selection.name, selection.stems_suffix()),
+            names,
+            clips,
+            gain: self.loudness_gain(&selection.key),
+            tempo,
+            ..PadSet::default()
+        })
+    }
+
+    /// Pads that play the selection's slices.
+    fn slice_pads(&self, selection: &Selection, slicing: Slicing, tempo: f32) -> Option<PadSet> {
+        let whole = match self.current().filter(|r| self.is_render_of(r, selection, tempo)) {
+            Some(r) => r,
+            None => {
+                let src = self.source(selection).ok()?;
+                let asset = self.make_asset(selection, &src).ok()?;
+                if !asset.is_loop && src.frames() as f32 > SONG_MIN_SECS * src.sample_rate as f32 && selection.chop.is_none() {
+                    return None; // a whole song that isn't analysed yet
+                }
+                let mut r = self.at_host_rate(asset.stretch_to(tempo));
+                r.span = self.span_of(selection);
+                Arc::new(r)
+            }
+        };
+        let mono: Vec<f32> = whole.samples.chunks_exact(2).map(|f| (f[0] + f[1]) * 0.5).collect();
+        let starts = slices::slice_starts(&mono, whole.sample_rate, whole.beats, slicing);
+        let clips: Vec<Arc<RenderedLoop>> = (0..starts.len())
+            .map(|k| {
+                let end = starts.get(k + 1).copied().unwrap_or(whole.frames());
+                // Cut from a stretched chop, so its tempo is worth knowing.
+                let name = format!("{} - slice {:02} - {}", whole.name, k + 1, loops::bpm_label(whole.bpm));
+                Arc::new(whole.slice(starts[k], end, &name))
+            })
+            .collect();
+        Some(PadSet {
+            folder: format!("{} - slices", whole.name),
+            names: vec!["slice".to_string(); clips.len()],
+            overviews: clips.iter().map(|c| min_max_overview_stereo(&c.samples, SLICE_OVERVIEW_POINTS)).collect(),
+            slices: Some(SliceInfo { starts, frames: whole.frames(), beats: whole.beats }),
+            clips,
+            gain: self.loudness_gain(&selection.key),
+            tempo,
+            ..PadSet::default()
+        })
+    }
+
+    /// Whether `r` is `selection`, complete, at `tempo` and the current pitch.
+    fn is_render_of(&self, r: &RenderedLoop, selection: &Selection, tempo: f32) -> bool {
+        r.key == selection.render_key() && (r.bpm - tempo).abs() < 1e-3 && !r.partial && r.pitch == self.pitch()
+    }
+
+    /// A song by an earlier analysis or as saved with the set, even if it
+    /// hasn't been analysed (again) yet.
+    fn is_known_song(&self, key: &str) -> bool {
+        let session = self.session.locked();
+        session.is_song && session.key == key
+    }
+
+    pub fn slicing(&self) -> Slicing {
+        Slicing::from_index(self.slicing.load(Ordering::Relaxed))
+    }
+
+    /// How `selection` is sliced: a chop, or a file that isn't a song, can
+    /// be; a whole song or a one-shot can't.
+    fn slicing_of(&self, selection: &Selection) -> Slicing {
+        let song = || {
+            self.song_view.locked().as_ref().is_some_and(|v| v.key == selection.key) || self.is_known_song(&selection.key)
+        };
+        match &selection.chop {
+            Some(c) if c.chop.bars == one_shots::ONE_SHOT => Slicing::Off,
+            None if song() => Slicing::Off,
+            _ => self.slicing(),
+        }
+    }
+
+    /// How what's selected right now is sliced.
+    pub fn effective_slicing(&self) -> Slicing {
+        let selection = self.selection.locked().clone();
+        self.slicing_of(&selection)
+    }
+
+    pub fn set_slicing(self: &Arc<Self>, slicing: Slicing) {
+        if self.slicing.swap(slicing.index(), Ordering::Relaxed) != slicing.index() {
+            self.refresh_pads();
+        }
+    }
+
+    /// Plays pad `k` from the window, as if it was hit (`release_pad` lets go).
+    pub fn press_pad(&self, k: usize) {
+        let count = (self.gui_press.load(Ordering::Relaxed) >> 8) + 1;
+        self.gui_press.store(count << 8 | k.min(127) as u64, Ordering::Relaxed);
+    }
+
+    pub fn release_pad(&self) {
+        self.gui_release.store(self.gui_press.load(Ordering::Relaxed) >> 8, Ordering::Relaxed);
+    }
+
+    // ---- The waveform's zoom ----
+
+    /// The frames of `view` the waveform shows: all of them until zoomed.
+    pub fn visible(&self, view: &SongView) -> (f64, f64) {
+        let range = self.wave_range.locked();
+        if range.0 == view.key && range.2 > range.1 { (range.1, range.2) } else { (0.0, view.frames as f64) }
+    }
+
+    /// Shows frames `from..to` (moved inside the song; not less than half a
+    /// second).
+    pub fn show_range(&self, view: &SongView, from: f64, to: f64) {
+        let all = view.frames as f64;
+        let width = (to - from).max(view.sample_rate as f64 * 0.5).min(all);
+        let from = from.min(all - width).max(0.0);
+        *self.wave_range.locked() = (view.key.clone(), from, from + width);
+    }
+
+    /// Scrolls the waveform just far enough to show frames `from..to`.
+    pub fn reveal(&self, view: &SongView, from: usize, to: usize) {
+        let (a, b) = self.visible(view);
+        let (from, to) = (from as f64, to as f64);
+        if from >= a && to <= b {
+            return;
+        }
+        if to - from >= b - a {
+            self.show_range(view, from, to);
+        } else {
+            let middle = (from + to) / 2.0;
+            self.show_range(view, middle - (b - a) / 2.0, middle + (b - a) / 2.0);
+        }
+    }
+
+    // ---- The user's own chops ----
+
+    /// The edits in effect for `key`: this set's, or the last ones made in
+    /// any set for a song that's new to this one.
+    pub fn edits_for(&self, key: &str) -> SongEdits {
+        let mut edits = self.edits.locked();
+        if edits.0 != key {
+            *edits = (key.to_string(), self.library.edits(key));
+        }
+        edits.1.clone()
+    }
+
+    /// Changes the selected song's edits, here and in the library.
+    fn change_edits(&self, key: &str, change: impl FnOnce(&mut SongEdits)) {
+        let mut edits = self.edits_for(key);
+        change(&mut edits);
+        edits.chops.sort_unstable();
+        edits.chops.dedup();
+        edits.bar_fixes.sort_unstable();
+        *self.edits.locked() = (key.to_string(), edits.clone());
+        self.library.set_edits(key, &edits);
+    }
+
+    /// The selected song's analysis.
+    pub fn view(&self) -> Option<Arc<SongView>> {
+        let key = self.selection.locked().key.clone();
+        self.song_view.locked().clone().filter(|v| v.key == key)
+    }
+
+    /// Puts `chop` of the selected song in the selection (not rendered yet).
+    /// True if that changed it.
+    pub fn select_chop(&self, chop: chops::Chop) -> bool {
+        let Some(view) = self.view() else { return false };
+        let new = Some(view.select(chop));
+        let mut sel = self.selection.locked();
+        if sel.key != view.key || sel.chop == new {
+            return false;
+        }
+        sel.chop = new;
+        self.publish_tile(&sel);
+        true
+    }
+
+    /// Selects frames `start..end` of the song.
+    pub fn pick(&self, start: usize, end: usize) -> bool {
+        self.view().is_some_and(|view| self.select_chop(view.picked(start, end)))
+    }
+
+    /// Keeps the selected chop among the user's own and shows those. With
+    /// `instead_of` (start, end), it takes that one's place.
+    pub fn keep_chop(self: &Arc<Self>, instead_of: Option<(usize, usize)>) {
+        let Some((key, chop)) = self.selected_chop() else { return };
+        self.change_edits(&key, |e| {
+            e.chops.retain(|c| Some(*c) != instead_of);
+            e.chops.push((chop.start, chop.end));
+        });
+        self.chop_length.store(chops::MINE, Ordering::Relaxed);
+        self.show_mine(Some(&chop));
+    }
+
+    /// Drops the selected chop from the user's own.
+    pub fn forget_chop(self: &Arc<Self>) {
+        let Some((key, chop)) = self.selected_chop() else { return };
+        self.change_edits(&key, |e| e.chops.retain(|c| *c != (chop.start, chop.end)));
+        self.show_mine(Some(&chop));
+    }
+
+    /// The song and its selected chop, if one is selected.
+    pub fn selected_chop(&self) -> Option<(String, chops::Chop)> {
+        let sel = self.selection.locked();
+        Some((sel.key.clone(), sel.chop.as_ref()?.chop.clone()))
+    }
+
+    /// Whether the selection is one of the user's own chops.
+    pub fn is_kept(&self) -> bool {
+        self.selection.locked().chop.as_ref().is_some_and(|c| c.chop.bars == chops::MINE && c.index != NO_TILE)
+    }
+
+    /// Puts the user's chops, as edited, in the song's list, and points the
+    /// selection at `chop`'s tile there (if it has one).
+    fn show_mine(self: &Arc<Self>, chop: Option<&chops::Chop>) {
+        let Some(view) = self.view() else { return };
+        let mut new = (*view).clone();
+        new.set_mine(&self.edits_for(&view.key));
+        if let Some(chop) = chop {
+            let mut sel = self.selection.locked();
+            if sel.key == view.key {
+                sel.chop = Some(new.select(new.picked(chop.start, chop.end)));
+            }
+        }
+        self.replace_view(&view, new);
+        self.refresh_pads();
+    }
+
+    /// Bars start at `frame` from there on (`None`: as detected again).
+    /// The song is analysed again in the background.
+    pub fn fix_bars(self: &Arc<Self>, frame: Option<usize>) {
+        let Some(view) = self.view() else { return };
+        self.change_edits(&view.key, |e| match frame {
+            Some(frame) => {
+                // It replaces a fix less than a bar away: that one was meant.
+                let near = (3.5 * 60.0 / view.bpm * view.sample_rate as f32) as usize;
+                e.bar_fixes.retain(|f| f.abs_diff(frame) > near);
+                e.bar_fixes.push(frame);
+            }
+            None => e.bar_fixes.clear(),
+        });
+        let shared = self.clone();
+        crate::safety::spawn("tempo-sampler-chops", move || {
+            let selection = shared.selection.locked().clone();
+            if let Ok(src) = shared.source(&selection) {
+                shared.analyse_if_song(&selection, &src);
+            }
+        });
+    }
+
+    /// Swaps in `new` for `old`, unless something else has replaced `old`.
+    /// The selection's tile is found again in it.
+    fn replace_view(&self, old: &Arc<SongView>, new: SongView) -> bool {
+        {
+            let mut current = self.song_view.locked();
+            if !current.as_ref().is_some_and(|c| Arc::ptr_eq(c, old)) {
+                return false;
+            }
+            *current = Some(Arc::new(new));
+        }
+        self.relink_selection();
+        true
+    }
+
+    /// Points the selection at its chop's tile in the song's current list,
+    /// and tells the window which tile that is.
+    fn relink_selection(&self) {
+        let view = self.view();
+        let mut sel = self.selection.locked();
+        if let Some(view) = view.filter(|v| v.key == sel.key) {
+            if let Some(c) = sel.chop.as_mut() {
+                *c = ChopSel { number: c.number, ..view.select(c.chop.clone()) };
+            }
+        }
+        self.publish_tile(&sel);
+        drop(sel);
+        self.song_view_version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn publish_tile(&self, sel: &Selection) {
+        let tile = match &sel.chop {
+            None => -1,
+            Some(c) if c.index == NO_TILE => -2,
+            Some(c) => c.index as i64,
+        };
+        self.selected_tile.store(tile, Ordering::Relaxed);
     }
 
     /// Brings the plugin in line with its parameters, the way the same
     /// clicks in the GUI would. Does nothing for values already in effect,
     /// so the GUI (which sets both) and the host can't fight.
     pub fn apply_params(self: &Arc<Self>, values: ParamValues) {
-        let ParamValues { stem_mask, chop_length, tempo_scale, pitch } = values;
+        let ParamValues { stem_mask, chop_length, tempo_scale, pitch, slicing } = values;
         // Transpose / Detune: everything is re-rendered at the new pitch.
         let mut rerender = self.set_pitch(pitch);
         // Stems (at least one stays on). Applied to the selection once its
@@ -409,6 +880,7 @@ impl Shared {
             self.refresh_pads();
             self.save_session();
         }
+        self.set_slicing(slicing);
         // ½× / 1× / 2× for the selected file (saved per file, as in the GUI).
         let key = self.selection.locked().key.clone();
         if let Some(entry) = self.library.entry(&key) {
@@ -429,7 +901,11 @@ impl Shared {
 
     /// The pitch shift applied to renders.
     pub fn pitch(&self) -> Pitch {
-        Pitch { semitones: self.transpose.load(Ordering::Relaxed), cents: self.detune.load(Ordering::Relaxed) }
+        Pitch {
+            semitones: self.transpose.load(Ordering::Relaxed),
+            cents: self.detune.load(Ordering::Relaxed),
+            repitch: self.repitch.load(Ordering::Relaxed),
+        }
     }
 
     /// Sets the pitch shift; true if it changed.
@@ -437,12 +913,23 @@ impl Shared {
         let old = self.pitch();
         self.transpose.store(pitch.semitones, Ordering::Relaxed);
         self.detune.store(pitch.cents, Ordering::Relaxed);
+        self.repitch.store(pitch.repitch, Ordering::Relaxed);
         old != pitch
     }
 
     /// The gain that plays `key` at the common preview loudness.
     fn loudness_gain(&self, key: &str) -> f32 {
-        self.library.entry(key).and_then(|e| e.loudness).map_or(1.0, key::matching_gain)
+        self.loudness(key).map_or(1.0, key::matching_gain)
+    }
+
+    /// A sample's level: from the library, or what the set saved (the
+    /// library only loads once the window opens, and a reopened set has to
+    /// sound the same before that).
+    fn loudness(&self, key: &str) -> Option<f32> {
+        self.library.entry(key).and_then(|e| e.loudness).or_else(|| {
+            let session = self.session.locked();
+            session.loudness.filter(|_| session.key == key)
+        })
     }
 
     /// Converts a render to the host's sample rate (high-quality windowed
@@ -460,8 +947,11 @@ impl Shared {
     /// Marks the current selection as the clip the audio thread should play
     /// (not from the audio thread: it locks the selection).
     pub fn want_selection(&self) {
-        let key = self.selection.locked().render_key();
-        self.wanted_key.store(loops::key_hash(&key), Ordering::Relaxed);
+        {
+            let sel = self.selection.locked();
+            self.wanted_key.store(loops::key_hash(&sel.render_key()), Ordering::Relaxed);
+            self.publish_tile(&sel);
+        }
         self.save_session();
     }
 
@@ -470,12 +960,17 @@ impl Shared {
         let sel = self.selection.locked().clone();
         let file_size = sel.path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len());
         let analysed = self.song_view.locked().as_ref().is_some_and(|v| v.key == sel.key);
+        let edits = if sel.path.is_some() { self.edits_for(&sel.key) } else { SongEdits::default() };
+        let loudness = self.loudness(&sel.key);
         let mut session = self.session.locked();
         let is_song = analysed || (session.is_song && session.key == sel.key);
         let mut applied = self.applied_session.locked();
         *session = SessionState {
             is_song,
             chop: sel.chop.as_ref().map(|c| (c.chop.start, c.chop.end)),
+            picked: sel.chop.as_ref().is_some_and(|c| c.chop.bars == chops::MINE),
+            edits,
+            loudness,
             key: sel.key,
             path: sel.path,
             name: sel.name,
@@ -544,8 +1039,10 @@ impl Shared {
             stem_mask: ALL_STEMS,
         };
         if let Some((start, end)) = saved.chop {
-            *self.restore_chop.locked() = Some((saved.key.clone(), start, end));
+            *self.restore_chop.locked() = Some((saved.key.clone(), start, end, saved.picked));
         }
+        // This set's own chops, even if they've since changed in another.
+        *self.edits.locked() = (saved.key.clone(), saved.edits.clone());
         if saved.is_song {
             if let Some(path) = &saved.path {
                 self.request_stems(&saved.key, path); // from the cache if split before
@@ -637,7 +1134,7 @@ impl Shared {
         // Tiles show the mix of the stems that are on: work those waveforms
         // out here rather than in the GUI's next draw.
         if selection.stem_mask != ALL_STEMS {
-            let _ = self.mixed_chop_overviews(selection.stem_mask);
+            let _ = self.mixed_peaks(selection.stem_mask);
         }
         // Selection, tempo or stems changed: the pads follow.
         self.refresh_pads();
@@ -748,12 +1245,19 @@ impl Shared {
         let one_shot = selection.chop.as_ref().is_some_and(|c| c.chop.bars == one_shots::ONE_SHOT);
         let (name, bpm) = match &selection.chop {
             Some(c) if one_shot => (format!("{} - one shot {}", selection.name, c.number), c.chop.bpm),
+            Some(c) if c.chop.bars == chops::MINE => {
+                (format!("{} - bar {} ({})", selection.name, c.chop.position(), c.chop.length()), c.chop.bpm)
+            }
             Some(c) => (format!("{} - {} bar chop {}", selection.name, c.chop.bars, c.number), c.chop.bpm),
             None => (selection.name.clone(), selection.bpm),
         };
         let asset = LoopAsset::new(&selection.render_key(), &(name + &selection.stems_suffix()), bpm, src.sample_rate, samples)
             .with_pitch(self.pitch());
-        Ok(if one_shot { asset.into_one_shot() } else { asset })
+        Ok(match &selection.chop {
+            Some(_) if one_shot => asset.into_one_shot(),
+            Some(c) => asset.with_length(c.chop.beats, c.chop.loops()),
+            None => asset,
+        })
     }
 
     /// Runs chop analysis for a song (not a short loop) if it hasn't been
@@ -766,13 +1270,15 @@ impl Shared {
         if secs < SONG_MIN_SECS || bpm::is_loop(secs, selection.bpm) {
             return;
         }
+        let edits = self.edits_for(&selection.key);
         if let Some(view) = self.song_view.locked().as_ref() {
-            if view.key == selection.key && view.bpm == selection.bpm {
+            if view.key == selection.key && view.bpm == selection.bpm && view.bar_fixes == edits.bar_fixes {
                 return;
             }
         }
-        // One analysis per file and tempo at a time (renders come in bursts).
-        let job = format!("{}@{}", selection.key, selection.bpm);
+        // One analysis per file, tempo and bars at a time (renders come in
+        // bursts).
+        let job = format!("{}@{} {:?}", selection.key, selection.bpm, edits.bar_fixes);
         {
             let mut running = self.analysing.locked();
             if running.as_deref() == Some(job.as_str()) {
@@ -781,34 +1287,27 @@ impl Shared {
             *running = Some(job.clone());
         }
         let mono: Vec<f32> = src.samples.chunks(2).map(|f| (f[0] + f[1]) * 0.5).collect();
-        let analysis = chops::analyse_song(&mono, src.sample_rate, selection.bpm);
-        let overview = min_max_overview(&mono, OVERVIEW_POINTS);
-        let chop_overviews = analysis
-            .chops
-            .iter()
-            .map(|c| min_max_overview(&mono[c.start.min(mono.len())..c.end.min(mono.len())], CHOP_OVERVIEW_POINTS))
-            .collect();
+        let analysis = chops::analyse_song(&mono, src.sample_rate, selection.bpm, &edits.bar_fixes);
         // One-shots in the full mix for now; `update_one_shots` redoes them
         // for the stems that are on.
         let mut chops = analysis.chops;
-        let mut chop_overviews: Vec<_> = chop_overviews;
-        for shot in one_shots::find_one_shots(&mono, src.sample_rate, selection.bpm) {
-            chop_overviews.push(min_max_overview(&mono[shot.start..shot.end], CHOP_OVERVIEW_POINTS));
-            chops.push(shot);
-        }
-        *self.song_view.locked() = Some(Arc::new(SongView {
+        chops.extend(one_shots::find_one_shots(&mono, src.sample_rate, selection.bpm));
+        let mut view = SongView {
             key: selection.key.clone(),
             bpm: selection.bpm,
             frames: src.frames(),
             sample_rate: src.sample_rate,
-            overview,
+            peaks: Arc::new(peaks_of(&mono, PEAK_FRAMES)),
+            beats: analysis.beats,
             bar_starts: analysis.bar_starts,
+            bar_fixes: edits.bar_fixes.clone(),
             chops,
-            chop_overviews,
             one_shot_mask: ALL_STEMS,
-        }));
+        };
+        view.set_mine(&edits);
+        *self.song_view.locked() = Some(Arc::new(view));
         self.restore_saved_chop();
-        self.song_view_version.fetch_add(1, Ordering::Relaxed);
+        self.relink_selection();
         let current = self.selection.locked().clone();
         self.update_one_shots(&current);
         {
@@ -827,9 +1326,17 @@ impl Shared {
     fn restore_saved_chop(&self) {
         let Some(view) = self.song_view.locked().clone() else { return };
         let mut restore = self.restore_chop.locked();
-        let Some((key, start, end)) = restore.clone() else { return };
+        let Some((key, start, end, picked)) = restore.clone() else { return };
         if key != view.key || self.selection.locked().chop.is_some() {
             restore.take(); // another song, or a chop picked since: too late
+            return;
+        }
+        if picked {
+            restore.take();
+            let mut sel = self.selection.locked();
+            if sel.key == key {
+                sel.chop = Some(view.select(view.picked(start, end)));
+            }
             return;
         }
         // The same frames, or (if chop detection has changed since the set
@@ -878,50 +1385,17 @@ impl Shared {
             &mixed
         };
         let shots = one_shots::find_one_shots(heard, view.sample_rate, view.bpm);
-        let bar_chops = view.chops.iter().take_while(|c| c.bars != one_shots::ONE_SHOT).count();
-        let mut chops = view.chops[..bar_chops].to_vec();
-        let mut chop_overviews = view.chop_overviews[..bar_chops].to_vec();
-        for shot in shots {
-            chop_overviews.push(min_max_overview(&full[shot.start..shot.end.min(full.len())], CHOP_OVERVIEW_POINTS));
-            chops.push(shot);
-        }
-        let new = Arc::new(SongView {
-            key: view.key.clone(),
-            bpm: view.bpm,
-            frames: view.frames,
-            sample_rate: view.sample_rate,
-            overview: view.overview.clone(),
-            bar_starts: view.bar_starts.clone(),
-            chops,
-            chop_overviews,
-            one_shot_mask: mask,
-        });
-        {
-            let mut current = self.song_view.locked();
-            if !current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &view)) {
-                return false; // replaced meanwhile
-            }
-            *current = Some(new.clone());
-        }
-        *self.mixed_overviews.locked() = None;
+        let (mine, mut chops): (Vec<_>, Vec<_>) =
+            view.chops.iter().filter(|c| c.bars != one_shots::ONE_SHOT).cloned().partition(|c| c.bars == chops::MINE);
+        chops.extend(shots);
+        chops.extend(mine);
         // A selected one-shot keeps playing; its tile is found again if
         // it's still there.
-        {
-            let mut sel = self.selection.locked();
-            if sel.key == new.key {
-                if let Some(c) = sel.chop.as_mut().filter(|c| c.chop.bars == one_shots::ONE_SHOT) {
-                    match new.chops.iter().position(|x| x.start == c.chop.start && x.end == c.chop.end) {
-                        Some(i) => {
-                            c.index = i;
-                            c.number = i - bar_chops + 1;
-                        }
-                        None => c.index = usize::MAX,
-                    }
-                }
-            }
+        if !self.replace_view(&view, SongView { chops, one_shot_mask: mask, ..(*view).clone() }) {
+            return false; // replaced meanwhile
         }
         self.restore_saved_chop();
-        self.song_view_version.fetch_add(1, Ordering::Relaxed);
+        self.relink_selection();
         true
     }
 
@@ -1029,24 +1503,18 @@ impl Shared {
         });
     }
 
-    /// Waveform overviews of every chop, mixed from the enabled stems.
-    /// Cached per song and mask; `None` if the stems aren't ready.
-    pub fn mixed_chop_overviews(&self, mask: u8) -> Option<Arc<Vec<Vec<(f32, f32)>>>> {
+    /// The selected song's waveform with only the stems in `mask`. Cached
+    /// per song and mask; `None` if the stems aren't ready.
+    pub fn mixed_peaks(&self, mask: u8) -> Option<Arc<Vec<(f32, f32)>>> {
         let view = self.song_view.locked().clone()?;
-        if let Some((key, m, cached)) = self.mixed_overviews.locked().as_ref() {
+        if let Some((key, m, cached)) = self.mixed_peaks.locked().as_ref() {
             if *key == view.key && *m == mask {
                 return Some(cached.clone());
             }
         }
-        let stems = self.stems_for(&view.key)?;
-        let overviews: Vec<Vec<(f32, f32)>> = view
-            .chops
-            .iter()
-            .map(|c| min_max_overview_mixed(&stems, mask, c.start, c.end, CHOP_OVERVIEW_POINTS))
-            .collect();
-        let overviews = Arc::new(overviews);
-        *self.mixed_overviews.locked() = Some((view.key.clone(), mask, overviews.clone()));
-        Some(overviews)
+        let peaks = Arc::new(mixed_peaks(&*self.stems_for(&view.key)?, mask));
+        *self.mixed_peaks.locked() = Some((view.key.clone(), mask, peaks.clone()));
+        Some(peaks)
     }
 
     /// Exports the current selection at the host tempo (the drag area and
@@ -1065,11 +1533,8 @@ impl Shared {
         if bpm <= 0.0 {
             return Err("No tempo from Ableton yet".into());
         }
-        let wanted = selection.render_key();
-        if let Some(r) = self.current() {
-            if r.key == wanted && (r.bpm - bpm).abs() < 1e-3 && !r.partial && r.pitch == self.pitch() {
-                return self.write_export(r);
-            }
+        if let Some(r) = self.current().filter(|r| self.is_render_of(r, selection, bpm)) {
+            return self.write_export(r);
         }
         let src: Arc<Source> = match (&selection.chop, &selection.path) {
             // A chop: its song is already decoded. Never wait on a decode
@@ -1114,7 +1579,7 @@ impl Shared {
 
     /// Writes a render to the export folder. Song renders can be tens of
     /// MB, so the same render is written at most once.
-    fn write_export(&self, rendered: Arc<RenderedLoop>) -> Result<PathBuf, String> {
+    pub fn write_export(&self, rendered: Arc<RenderedLoop>) -> Result<PathBuf, String> {
         let mut exported = self.exported.locked();
         if let Some((done, path)) = exported.as_ref() {
             if Arc::ptr_eq(done, &rendered) && path.exists() {
@@ -1124,6 +1589,36 @@ impl Shared {
         let path = rendered.write_wav(&loops::export_dir()).map_err(|e| e.to_string())?;
         *exported = Some((rendered, path.clone()));
         Ok(path)
+    }
+
+    /// Writes every pad's clip as a WAV, in a folder of their own, and
+    /// returns them in pad order: dropped on a Drum Rack pad together, they
+    /// fill the pads from there up. The names start with the pad's number,
+    /// so sorting them by name gives the same order.
+    pub fn export_pads(&self) -> Result<Vec<PathBuf>, String> {
+        let set = self.pad_set().ok_or("The pads are still being made, try again in a moment")?;
+        let dir = loops::export_dir().join(set.folder_name(self.pitch()));
+        let numbered: Vec<usize> = (0..set.clips.len()).collect();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        library::parallel_map(&numbered, threads, |&k| {
+            let name = format!("{:02} {}.wav", k + 1, set.names[k]);
+            Some(set.clips[k].write_wav_as(&dir, &name).map_err(|e| e.to_string()))
+        })
+        .into_iter()
+        .collect()
+    }
+
+    /// Writes a MIDI clip for the pads: what was last played on them, or
+    /// (if nothing was) all of them in order. Returns it and which it was.
+    pub fn export_midi(&self) -> Result<(PathBuf, bool), String> {
+        let set = self.pad_set().ok_or("The pads are still being made, try again in a moment")?;
+        let (clip, played) = match self.played.take() {
+            Some(take) => (take, true),
+            None => (set.in_order(), false),
+        };
+        let name = if played { "take.mid" } else { "pattern.mid" };
+        let dir = loops::export_dir().join(set.folder_name(self.pitch()));
+        loops::write_unique(&dir, name, &clip.to_file()).map(|p| (p, played)).map_err(|e| e.to_string())
     }
 }
 
@@ -1148,6 +1643,16 @@ pub struct SessionState {
     /// The file's size when saved, to recognise it if it has moved.
     #[serde(default)]
     pub file_size: Option<u64>,
+    /// `chop` was picked in the waveform, rather than one of the tiles.
+    #[serde(default)]
+    pub picked: bool,
+    /// The user's own chops and bar fixes for the file.
+    #[serde(default)]
+    pub edits: SongEdits,
+    /// The file's level, for matching its loudness before the library has
+    /// loaded.
+    #[serde(default)]
+    pub loudness: Option<f32>,
 }
 
 /// Bump when `SessionState` changes meaning, and handle the older versions
@@ -1156,16 +1661,70 @@ pub const SESSION_VERSION: u32 = 1;
 
 /// Clips for MIDI pads, rendered ahead so a pad plays at once.
 pub struct PadSet {
-    /// Chop tiles of the shown length, in tile order: note 36 + k plays
-    /// `clips[k]`. Empty for a loop or short sample (any pad plays the
-    /// current clip) or while a song's set is still being rendered.
+    /// The chop tiles shown, or the slices of the selected chop, in tile
+    /// order: note 36 + k plays `clips[k]`. Empty for a loop or short sample
+    /// (any pad plays the current clip) or while a set is being rendered.
     pub clips: Vec<Arc<RenderedLoop>>,
-    /// `song_view.chops` index of each clip, so the GUI can light its tile.
-    pub chop_indices: Vec<usize>,
-    /// Not a song: any pad plays whatever is selected.
+    /// Any pad plays whatever is selected.
     pub play_current: bool,
     /// Loudness-matching gain for these clips (see `Shared::preview_gain`).
     pub gain: f32,
+    /// The clips are slices.
+    pub slices: Option<SliceInfo>,
+    /// Waveforms of the slices, for their tiles.
+    pub overviews: Vec<Vec<(f32, f32)>>,
+    /// What to call them all, and each, when they're dragged out.
+    folder: String,
+    names: Vec<String>,
+    tempo: f32,
+}
+
+/// Where a set of slices was cut.
+pub struct SliceInfo {
+    /// Frames in the stretched chop where they start, and its length.
+    pub starts: Vec<usize>,
+    pub frames: usize,
+    pub beats: f32,
+}
+
+impl Default for PadSet {
+    /// Silent pads.
+    fn default() -> Self {
+        Self {
+            clips: Vec::new(),
+            play_current: false,
+            gain: 1.0,
+            slices: None,
+            overviews: Vec::new(),
+            folder: String::new(),
+            names: Vec::new(),
+            tempo: 0.0,
+        }
+    }
+}
+
+impl PadSet {
+    fn folder_name(&self, pitch: Pitch) -> String {
+        format!("{} - {}{}", self.folder, loops::bpm_label(self.tempo), pitch.suffix())
+    }
+
+    /// Every pad once, in order: slices where they were in the chop, so it
+    /// plays as it was; chops one after the other.
+    fn in_order(&self) -> midi::Clip {
+        let mut at = 0.0;
+        let mut notes = Vec::new();
+        for (k, clip) in self.clips.iter().enumerate().take(128 - FIRST_PAD_NOTE as usize) {
+            let length = match (&self.slices, clip.one_shot) {
+                (Some(_), _) => clip.beats as f64,
+                // One-shots start on a beat.
+                (None, true) => ((clip.duration_secs() * self.tempo / 60.0) as f64).ceil().max(1.0),
+                (None, false) => clip.beats as f64,
+            };
+            notes.push(midi::Note { start: at, length, note: FIRST_PAD_NOTE + k as u8, velocity: 100 });
+            at += length;
+        }
+        midi::Clip { notes, beats: ((at - 1e-3) / 4.0).ceil().max(1.0) * 4.0 }
+    }
 }
 
 /// First pad note (C1 in Live / most pad controllers).
@@ -1184,6 +1743,7 @@ pub struct ParamValues {
     pub chop_length: usize,
     pub tempo_scale: f32,
     pub pitch: Pitch,
+    pub slicing: Slicing,
 }
 
 pub struct TempoSampler {
@@ -1209,6 +1769,14 @@ pub struct TempoSampler {
     /// Smoothed preview on/off level, 0.0..=1.0.
     preview_level: f32,
     preview_fade_coef: f32,
+    /// Like `preview_fade_coef`, for the start of a pad hit.
+    pad_attack_coef: f32,
+    /// Beats elapsed since the plugin started, at whatever the tempo was:
+    /// the clock pad hits are remembered by. Never jumps with the host.
+    clock_beats: f64,
+    /// Counts of the last press and release in the window acted on.
+    gui_pressed: u64,
+    gui_released: u64,
     // MIDI pads.
     from_pads: rtrb::Consumer<Arc<PadSet>>,
     to_pad_garbage: rtrb::Producer<Arc<PadSet>>,
@@ -1270,6 +1838,16 @@ pub struct TempoSamplerParams {
     /// Loop previews follow the host's beat position while it plays.
     #[id = "sync"]
     pub sync_preview: BoolParam,
+    /// Match the tempo like a record, by speed (the pitch follows), instead
+    /// of stretching.
+    #[id = "repitch"]
+    pub repitch: BoolParam,
+    /// Cut the selected chop into slices across the pads.
+    #[id = "slice"]
+    pub slice: EnumParam<SliceBy>,
+    /// The set's key, to show what fits it (see `key::project_key_name`).
+    #[id = "project_key"]
+    pub project_key: IntParam,
 }
 
 /// "+3", "-12", "0": how Ableton shows Transpose and Detune.
@@ -1287,7 +1865,31 @@ impl TempoSamplerParams {
     }
 
     pub fn pitch(&self) -> Pitch {
-        Pitch { semitones: self.transpose.value(), cents: self.detune.value() }
+        Pitch { semitones: self.transpose.value(), cents: self.detune.value(), repitch: self.repitch.value() }
+    }
+}
+
+#[derive(Enum, Debug, PartialEq, Clone, Copy)]
+pub enum SliceBy {
+    #[name = "Off"]
+    Off,
+    #[name = "1/4"]
+    Quarter,
+    #[name = "1/8"]
+    Eighth,
+    #[name = "1/16"]
+    Sixteenth,
+    #[name = "Hits"]
+    Hits,
+}
+
+impl SliceBy {
+    pub fn slicing(self) -> Slicing {
+        Slicing::from_index(self.to_index())
+    }
+
+    pub fn from_slicing(slicing: Slicing) -> Self {
+        Self::from_index(slicing.index())
     }
 }
 
@@ -1302,6 +1904,9 @@ pub enum ChopLength {
     /// Single sounds instead of bar-aligned loops (see `one_shots`).
     #[name = "One shots"]
     OneShots,
+    /// The chops the user picked and kept (see `chops::MINE`).
+    #[name = "Mine"]
+    Mine,
 }
 
 impl ChopLength {
@@ -1311,6 +1916,7 @@ impl ChopLength {
             ChopLength::Two => 2,
             ChopLength::Four => 4,
             ChopLength::OneShots => one_shots::ONE_SHOT,
+            ChopLength::Mine => chops::MINE,
         }
     }
 
@@ -1319,6 +1925,7 @@ impl ChopLength {
             1 => ChopLength::One,
             4 => ChopLength::Four,
             one_shots::ONE_SHOT => ChopLength::OneShots,
+            chops::MINE => ChopLength::Mine,
             _ => ChopLength::Two,
         }
     }
@@ -1369,8 +1976,8 @@ const MAX_VOICES: usize = 8;
 struct Voice {
     note: u8,
     clip: Arc<RenderedLoop>,
-    /// `song_view.chops` index of its tile, or -1.
-    chop: i64,
+    /// The tile it plays, unless it's the current clip.
+    pad: Option<usize>,
     pos: f64,
     /// Smoothed on/off level (fades in on the hit, out on release).
     level: f32,
@@ -1401,19 +2008,31 @@ impl Default for TempoSampler {
             to_audio_pads: Mutex::new(to_audio_pads),
             pad_garbage: Mutex::new(pad_garbage),
             pads_down: AtomicU64::new(0),
+            pad_set: Mutex::new(None),
+            slice_tiles: AtomicUsize::new(0),
+            wave_range: Mutex::default(),
+            pads_version: AtomicU64::new(0),
+            pads_meaning: Mutex::new(String::new()),
+            slicing: AtomicUsize::new(0),
+            played: midi::Played::default(),
+            gui_press: AtomicU64::new(0),
+            gui_release: AtomicU64::new(0),
             audio_fault: AtomicBool::new(false),
             host_rate: std::sync::atomic::AtomicU32::new(0),
             transpose: AtomicI32::new(0),
             detune: AtomicI32::new(0),
+            repitch: AtomicBool::new(false),
             preview_gain: AtomicF32::new(1.0),
             session: session.clone(),
             applied_session: Mutex::new(SessionState::default()),
             restore_chop: Mutex::new(None),
+            edits: Mutex::default(),
+            selected_tile: std::sync::atomic::AtomicI64::new(-1),
             playhead: AtomicF32::new(-1.0),
             chop_length: AtomicUsize::new(2),
             stem_switches: AtomicU8::new(ALL_STEMS),
             stems: Mutex::new(None),
-            mixed_overviews: Mutex::new(None),
+            mixed_peaks: Mutex::new(None),
             stem_state: Mutex::new((String::new(), StemState::Idle)),
             stem_progress: AtomicF32::new(0.0),
             stem_job: Mutex::new(None),
@@ -1449,6 +2068,10 @@ impl Default for TempoSampler {
                     .with_value_to_string(Arc::new(signed)),
                 picked: BoolParam::new("Sample pick", false),
                 sync_preview: BoolParam::new("Sync preview", true),
+                repitch: BoolParam::new("Repitch", false),
+                slice: EnumParam::new("Slice", SliceBy::Off),
+                project_key: IntParam::new("Project key", 0, IntRange::Linear { min: 0, max: key::PROJECT_KEYS })
+                    .with_value_to_string(Arc::new(|v| key::project_key_name(v).unwrap_or_else(|| "None".into()))),
             }),
             shared: Arc::new(shared),
             from_render,
@@ -1463,13 +2086,23 @@ impl Default for TempoSampler {
             was_preview_on: false,
             preview_level: 0.0,
             preview_fade_coef: 1.0,
+            pad_attack_coef: 1.0,
+            clock_beats: 0.0,
+            gui_pressed: 0,
+            gui_released: 0,
             from_pads,
             to_pad_garbage,
             pads: None,
             voices: std::array::from_fn(|_| None),
             last_voice: 0,
             faulted: false,
-            applied_params: ParamValues { stem_mask: ALL_STEMS, chop_length: 2, tempo_scale: 1.0, pitch: Pitch::NONE },
+            applied_params: ParamValues {
+                stem_mask: ALL_STEMS,
+                chop_length: 2,
+                tempo_scale: 1.0,
+                pitch: Pitch::NONE,
+                slicing: Slicing::Off,
+            },
         }
     }
 }
@@ -1482,6 +2115,7 @@ impl TempoSampler {
             chop_length: p.chop_length.value().bars(),
             tempo_scale: p.tempo_scale.value().factor(),
             pitch: p.pitch(),
+            slicing: p.slice.value().slicing(),
         }
     }
 
@@ -1489,16 +2123,16 @@ impl TempoSampler {
     /// Song pads play their chop tile; otherwise the current clip. In Mono
     /// mode the pads already playing are released (choked).
     fn pad_on(&mut self, note: u8, velocity: f32) {
-        let (clip, chop) = match self.pads.as_deref() {
+        let (clip, pad) = match self.pads.as_deref() {
             Some(set) if !set.play_current => {
                 let k = note.checked_sub(FIRST_PAD_NOTE).map(usize::from);
-                match k.and_then(|k| Some((set.clips.get(k)?.clone(), set.chop_indices[k] as i64))) {
-                    Some(hit) => hit,
+                match k.and_then(|k| Some((set.clips.get(k)?.clone(), k))) {
+                    Some((clip, k)) => (clip, Some(k)),
                     None => return, // no tile for this pad (or still rendering)
                 }
             }
             _ => match self.playing_loop.clone() {
-                Some(clip) => (clip, -1),
+                Some(clip) => (clip, None),
                 None => return,
             },
         };
@@ -1519,12 +2153,12 @@ impl TempoSampler {
         });
         let loudness = if !self.params.match_loudness.value() {
             1.0
-        } else if chop >= 0 {
+        } else if pad.is_some() {
             self.pads.as_deref().map_or(1.0, |set| set.gain)
         } else {
             self.shared.preview_gain.load(Ordering::Relaxed)
         };
-        let voice = Voice { note, clip, chop, pos: 0.0, level: 0.0, gain: velocity.clamp(0.0, 1.0) * loudness, held: true };
+        let voice = Voice { note, clip, pad, pos: 0.0, level: 0.0, gain: velocity.clamp(0.0, 1.0) * loudness, held: true };
         if let Some(old) = self.voices[slot].replace(voice) {
             let _ = self.to_garbage.push(old.clip); // freed off the audio thread
         }
@@ -1549,8 +2183,9 @@ impl TempoSampler {
             .voices
             .iter()
             .flatten()
-            .filter(|v| v.held && (0..64).contains(&v.chop))
-            .fold(0u64, |m, v| m | 1 << v.chop);
+            .filter(|v| v.held)
+            .filter_map(|v| v.pad.filter(|&k| k < 64))
+            .fold(0u64, |m, k| m | 1 << k);
         self.shared.pads_down.store(mask, Ordering::Relaxed);
     }
 }
@@ -1607,6 +2242,7 @@ impl Plugin for TempoSampler {
     ) -> bool {
         self.sample_rate = buffer_config.sample_rate;
         self.preview_fade_coef = 1.0 - (-1.0 / (PREVIEW_FADE_SECS * self.sample_rate)).exp();
+        self.pad_attack_coef = 1.0 - (-1.0 / (PAD_ATTACK_SECS * self.sample_rate)).exp();
         // Renders are made at the host's rate: if that changed, re-render
         // (the audio thread asks once it sees a tempo).
         let rate = self.sample_rate.round() as u32;
@@ -1638,6 +2274,8 @@ impl Plugin for TempoSampler {
         if self.shared.set_pitch(self.applied_params.pitch) {
             self.requested_bpm = 0.0;
         }
+        // So does the slicing; the pads are made after the next render.
+        self.shared.slicing.store(self.applied_params.slicing.index(), Ordering::Relaxed);
         true
     }
 
@@ -1765,6 +2403,9 @@ impl TempoSampler {
             shared.preview.store(false, Ordering::Relaxed);
         }
         self.was_playing = t.playing;
+        // For step 4b, which can't borrow the transport.
+        let t_tempo = t.tempo.unwrap_or(120.0);
+        let host_beats = t.pos_beats().filter(|_| t.playing);
         let preview_on = shared.preview.load(Ordering::Relaxed);
         if preview_on && !self.was_preview_on {
             self.play_pos = 0.0; // each press starts at the top
@@ -1830,6 +2471,25 @@ impl TempoSampler {
             }
         }
 
+        // Slice tiles pressed and let go of in the window play like pads.
+        let press = shared.gui_press.load(Ordering::Relaxed);
+        let release = shared.gui_release.load(Ordering::Relaxed);
+        let pressed_note = FIRST_PAD_NOTE.saturating_add((press & 0x7f) as u8);
+        if press >> 8 != self.gui_pressed {
+            self.gui_pressed = press >> 8;
+            self.pad_on(pressed_note, 1.0);
+        }
+        if release != self.gui_released && release == self.gui_pressed {
+            self.gui_released = release;
+            self.pad_off(pressed_note);
+        }
+
+        // Pad hits are remembered in beats, so what was played can be
+        // dragged out as MIDI.
+        let beats_per_sample = t_tempo / 60.0 / self.sample_rate as f64;
+        let clock = self.clock_beats;
+        self.clock_beats += buffer.samples() as f64 * beats_per_sample;
+
         // 4b. Pad voices: each plays its clip from the start while its pad
         // is held and fades out on release. Notes start on their own sample.
         let mut next_note = 0;
@@ -1841,12 +2501,13 @@ impl TempoSampler {
                 } else {
                     self.pad_off(note);
                 }
+                let into = i as f64 * beats_per_sample;
+                self.shared.played.push(clock + into, host_beats.map(|b| b + into), note, on.then_some(velocity));
                 next_note += 1;
             }
-            let coef = self.preview_fade_coef;
             for slot in 0..MAX_VOICES {
                 let Some(v) = self.voices[slot].as_mut() else { continue };
-                let target = if v.held { 1.0 } else { 0.0 };
+                let (target, coef) = if v.held { (1.0, self.pad_attack_coef) } else { (0.0, self.preview_fade_coef) };
                 v.level += (target - v.level) * coef;
                 let frames = v.clip.frames();
                 let one_shot = v.clip.one_shot;
@@ -2021,7 +2682,6 @@ mod tests {
         let shots: Vec<usize> = (0..view.chops.len()).filter(|&i| view.chops[i].bars == one_shots::ONE_SHOT).collect();
         assert!(shots.len() >= 8, "{} one-shots", shots.len());
         assert!(view.chops.iter().any(|c| c.bars == 2), "bar chops too");
-        assert_eq!(view.chop_overviews.len(), view.chops.len());
         // Bar chops first, one-shots after.
         assert!(shots.iter().all(|&i| i >= view.chops.len() - shots.len()));
 
@@ -2052,7 +2712,7 @@ mod tests {
         assert_eq!(shared.current().unwrap().pitch, Pitch::NONE);
         let plain = shared.current().unwrap();
 
-        values.pitch = Pitch { semitones: 3, cents: -20 };
+        values.pitch = Pitch { semitones: 3, cents: -20, repitch: false };
         shared.apply_params(values);
         let pitched = shared.current().unwrap();
         assert_eq!(pitched.pitch, values.pitch);
@@ -2107,7 +2767,7 @@ mod tests {
         }
         let view = shared.song_view.locked().clone().expect("song analysed");
         assert!(view.chops.len() >= chops::MIN_CHOPS);
-        assert_eq!(view.chop_overviews.len(), view.chops.len());
+        assert_eq!(view.peaks.len(), view.frames.div_ceil(PEAK_FRAMES));
         wait_rendered(&shared, id);
         let whole = shared.current().unwrap();
         assert!(!whole.is_loop);
@@ -2147,16 +2807,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The waveform drawn with some stems off is that of their mix.
     #[test]
-    fn stereo_overview_matches_mono_overview() {
-        let x: Vec<f32> = (0..20_001).map(|i| ((i as f32) * 0.37).sin() * (i % 7) as f32 * 0.1).collect();
-        let x = &x[..20_000];
-        let mono: Vec<f32> = x.chunks(2).map(|f| (f[0] + f[1]) * 0.5).collect();
-        assert_eq!(min_max_overview_stereo(x, 37), min_max_overview(&mono, 37));
-        let st = stems::Stems { sample_rate: 48_000, stems: [x.to_vec(), x.to_vec(), vec![0.0; x.len()], x.to_vec()] };
-        let mixed = stems::mix(&st, 0b1011, 100, 9_000);
+    fn stem_peaks_match_their_mix() {
+        let x: Vec<f32> = (0..1_200_002).map(|i| ((i as f32) * 0.37).sin() * (i % 7) as f32 * 0.1).collect();
+        let st = stems::Stems { sample_rate: 48_000, stems: [x.clone(), x.clone(), vec![0.0; x.len()], x.clone()] };
+        let mixed = stems::mix(&st, 0b1011, 0, x.len() / 2);
         let mono: Vec<f32> = mixed.chunks(2).map(|f| (f[0] + f[1]) * 0.5).collect();
-        assert_eq!(min_max_overview_mixed(&st, 0b1011, 100, 9_000, 37), min_max_overview(&mono, 37));
+        let (got, want) = (mixed_peaks(&st, 0b1011), peaks_of(&mono, PEAK_FRAMES));
+        assert_eq!(got.len(), want.len());
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert!(got.iter().zip(&want).all(|(g, w)| close(g.0, w.0) && close(g.1, w.1)));
     }
 
     /// MIDI pads: a song's chop tiles of the shown length are rendered ahead
@@ -2202,7 +2863,11 @@ mod tests {
         let view = shared.song_view.locked().clone().unwrap();
         let length = shared.chop_length.load(Ordering::Relaxed);
         let tiles: Vec<usize> = (0..view.chops.len()).filter(|&i| view.chops[i].bars == length).collect();
-        assert_eq!(set.chop_indices, tiles, "pads follow tile order");
+        assert_eq!(set.clips.len(), tiles.len());
+        let frames = view.frames as f32;
+        for (clip, &i) in set.clips.iter().zip(&tiles) {
+            assert_eq!(clip.span.unwrap().0, view.chops[i].start as f32 / frames, "pads follow tile order");
+        }
         let bar_frames = 4.0 * 60.0 / 120.0 * 48_000.0;
         for clip in &set.clips {
             assert!(clip.is_loop);
@@ -2215,14 +2880,14 @@ mod tests {
         assert!(plugin.voices.iter().all(|v| v.is_none()));
         plugin.pad_on(36, 0.5);
         let v = plugin.voices[plugin.last_voice].as_ref().unwrap();
-        assert_eq!((v.note, v.chop, v.pos, v.gain), (36, tiles[0] as i64, 0.0, 0.5));
+        assert_eq!((v.note, v.pad, v.pos, v.gain), (36, Some(0), 0.0, 0.5));
         assert!(Arc::ptr_eq(&v.clip, &set.clips[0]));
-        assert_eq!(shared.pads_down.load(Ordering::Relaxed), 1 << tiles[0]);
+        assert_eq!(shared.pads_down.load(Ordering::Relaxed), 0b01);
 
         // Mono (the default): the next pad chokes the first. Poly: both play.
         plugin.pad_on(37, 1.0);
         assert_eq!(plugin.voices.iter().flatten().filter(|v| v.held).count(), 1);
-        assert_eq!(shared.pads_down.load(Ordering::Relaxed), 1 << tiles[1]);
+        assert_eq!(shared.pads_down.load(Ordering::Relaxed), 0b10);
         plugin.pad_off(37);
         assert_eq!(shared.pads_down.load(Ordering::Relaxed), 0);
         assert!(plugin.voices.iter().flatten().all(|v| !v.held), "released voices fade out");
@@ -2306,6 +2971,256 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A 40 s "song" (the test loop at 97 BPM after a short intro) in a
+    /// folder of its own, selected in a new plugin and analysed.
+    fn analysed_song(test: &str) -> (TempoSampler, Arc<Shared>, PathBuf) {
+        let looped = LoopAsset::test_loop().stretch_to(97.0).samples;
+        let mut samples = vec![0.0f32; 2 * 24_000];
+        while samples.len() < 2 * 48_000 * 40 {
+            samples.extend_from_slice(&looped);
+        }
+        let dir = std::env::temp_dir().join(format!("tempo-sampler-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.wav");
+        let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        samples.iter().for_each(|s| w.write_sample(*s).unwrap());
+        w.finalize().unwrap();
+        let plugin = TempoSampler::default();
+        let shared = plugin.shared.clone();
+        shared.transport.tempo.store(120.0, Ordering::Relaxed);
+        *shared.selection.locked() = Selection {
+            key: path.to_string_lossy().into(),
+            path: Some(path),
+            name: "song".into(),
+            bpm: 97.0,
+            chop: None,
+            stem_mask: ALL_STEMS,
+        };
+        let selection = shared.selection.locked().clone();
+        let src = shared.source(&selection).unwrap();
+        shared.analyse_if_song(&selection, &src);
+        assert!(shared.view().is_some());
+        (plugin, shared, dir)
+    }
+
+    fn render_now(shared: &Arc<Shared>, bpm: f32) -> Arc<RenderedLoop> {
+        let id = shared.next_request();
+        shared.render(id, bpm);
+        wait_rendered(shared, id);
+        shared.current().unwrap()
+    }
+
+    /// The pads' set, once it's made (and `ok` says it's the one meant).
+    fn wait_pads(shared: &Shared, ok: impl Fn(&PadSet) -> bool) -> Arc<PadSet> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(set) = shared.pad_set().filter(|s| ok(s)) {
+                return set;
+            }
+            assert!(Instant::now() < deadline, "no such pad set");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn dragging_across_the_waveform_picks_whole_beats() {
+        let (_plugin, shared, dir) = analysed_song("ranges");
+        let v = shared.view().unwrap();
+        let b = &v.beats;
+        let near = |i: usize| b[i] + 3_000; // a bit off beat i
+        assert_eq!(v.range(b[8], near(11), false), (b[8], b[11]));
+        assert_eq!(v.range(b[8], near(5), false), (b[5], b[8]), "backwards");
+        assert_eq!(v.range(b[8], near(8), false), (b[8], b[9]), "never less than a beat");
+        assert_eq!(v.range(b[8], b[8] - 3_000, false), (b[7], b[8]));
+        assert_eq!(v.range(b[8], near(11), true), (b[8], near(11)), "free of the beats");
+        assert_eq!(v.range(b[8], b[8] + 10, true), (b[8], b[8] + 2_400), "at least 50 ms");
+        assert_eq!(v.range(b[8], usize::MAX, false).1, *b.last().unwrap());
+
+        // Moving keeps the length in beats, and stays inside the song.
+        assert_eq!(v.moved((b[8], b[11]), near(20), false), (b[20], b[23]));
+        let n = b.len();
+        assert_eq!(v.moved((b[8], b[11]), v.frames, false), (b[n - 4], b[n - 1]));
+        assert_eq!(v.moved((b[8], b[11]), 0, false).0, b[0]);
+        assert_eq!(v.moved((100, 5_100), 777, true), (777, 5_777));
+
+        // Pressing gives the bars there: the suggested chop, if one starts
+        // on that bar.
+        let c = v.chops.iter().find(|c| c.bars == 2).unwrap();
+        assert_eq!(v.bars_at(c.start + 1_000, 2).unwrap(), *c);
+        let four = v.bars_at(v.bar_starts[3] + 1_000, 4).unwrap();
+        assert_eq!((four.start, four.beats), (v.bar_starts[3], 16.0));
+
+        // The zoom stays inside the song and follows what's selected.
+        assert_eq!(shared.visible(&v), (0.0, v.frames as f64));
+        shared.show_range(&v, -50_000.0, 100_000.0);
+        assert_eq!(shared.visible(&v), (0.0, 150_000.0));
+        shared.reveal(&v, 10_000, 20_000);
+        assert_eq!(shared.visible(&v), (0.0, 150_000.0), "already in view");
+        shared.reveal(&v, 400_000, 420_000);
+        assert_eq!(shared.visible(&v), (335_000.0, 485_000.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pick three beats by hand, keep them, and find them again in a
+    /// reopened set and in a new one.
+    #[test]
+    fn own_chops_are_kept() {
+        let (plugin, shared, dir) = analysed_song("mine");
+        let v = shared.view().unwrap();
+        let (start, end) = (v.beats[9], v.beats[12]);
+        assert!(shared.pick(start, end));
+        assert!(!shared.pick(start, end), "the same again");
+        assert!(!shared.is_kept());
+        let r = render_now(&shared, 120.0);
+        assert_eq!(shared.selected_tile.load(Ordering::Relaxed), -2, "no tile yet");
+        assert!(r.is_loop, "whole beats repeat");
+        assert_eq!((r.beats, r.frames()), (3.0, 72_000));
+        assert!(r.name.starts_with("song - bar ") && r.name.ends_with("(3 beats)"), "{}", r.name);
+
+        shared.keep_chop(None);
+        let v = shared.view().unwrap();
+        let mine = v.group(chops::MINE);
+        assert_eq!(mine, v.chops.len() - 1..v.chops.len(), "last in the list");
+        assert!(shared.is_kept());
+        assert_eq!(shared.selected_tile.load(Ordering::Relaxed), mine.start as i64);
+        assert_eq!(shared.chop_length.load(Ordering::Relaxed), chops::MINE);
+        // A second one, then the first is stretched by a beat.
+        shared.pick(v.beats[20], v.beats[24]);
+        shared.keep_chop(None);
+        shared.pick(start, v.beats[13]);
+        shared.keep_chop(Some((start, end)));
+        let v = shared.view().unwrap();
+        let mine: Vec<_> = v.chops[v.group(chops::MINE)].iter().map(|c| (c.start, c.end)).collect();
+        assert_eq!(mine, [(start, v.beats[13]), (v.beats[20], v.beats[24])]);
+        // They're on the pads.
+        let set = wait_pads(&shared, |s| s.clips.len() == 2);
+        assert_eq!((set.clips[0].beats, set.clips[1].beats), (4.0, 4.0));
+
+        // Reopened: the same chop is selected, and both are there.
+        shared.want_selection();
+        let mut state: SessionState =
+            serde_json::from_str(&serde_json::to_string(&*plugin.params.session.locked()).unwrap()).unwrap();
+        assert!(state.picked && state.edits.chops == mine);
+        state.is_song = false; // no stem split in tests
+        let reopened = TempoSampler::default();
+        *reopened.params.session.locked() = state;
+        let shared2 = reopened.shared.clone();
+        assert!(shared2.restore_if_loaded());
+        let selection = shared2.selection.locked().clone();
+        let src = shared2.source(&selection).unwrap();
+        shared2.analyse_if_song(&selection, &src);
+        let (_, c) = shared2.selected_chop().expect("chop restored");
+        assert_eq!((c.start, c.end), mine[0]);
+        assert!(shared2.is_kept());
+        // Forgetting one leaves the other.
+        shared2.forget_chop();
+        let v2 = shared2.view().unwrap();
+        assert_eq!(v2.group(chops::MINE).len(), 1);
+        assert!(!shared2.is_kept());
+        // The first set still has its own two.
+        assert_eq!(shared.edits_for(&v.key).chops.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bar_can_be_moved_and_put_back() {
+        let (_plugin, shared, dir) = analysed_song("barfix");
+        let before = shared.view().unwrap();
+        // Two beats into bar 5.
+        let at = before.beats.iter().position(|&b| b == before.bar_starts[4]).unwrap() + 2;
+        let wait = |ok: &dyn Fn(&SongView) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let v = shared.view().unwrap();
+                if ok(&v) {
+                    return v;
+                }
+                assert!(Instant::now() < deadline, "bars not updated");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        shared.fix_bars(Some(before.beats[at]));
+        let v = wait(&|v| !v.bar_fixes.is_empty());
+        assert!(v.bar_starts.contains(&before.beats[at]));
+        assert!(v.bar_starts.contains(&before.beats[at + 4]), "and every bar after it");
+        assert_eq!(v.bar_starts[..5], before.bar_starts[..5], "bars before it stay");
+        assert!(v.chops.iter().filter(|c| c.bars == 1).all(|c| v.bar_starts.contains(&c.start)));
+        shared.fix_bars(None);
+        let v = wait(&|v| v.bar_fixes.is_empty());
+        assert_eq!(v.bar_starts, before.bar_starts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chop sliced across the pads, dragged out as a set and as MIDI.
+    #[test]
+    fn slices_fill_the_pads_and_export_in_order() {
+        let (mut plugin, shared, dir) = analysed_song("slices");
+        let v = shared.view().unwrap();
+        shared.select_chop(v.chops[v.group(2)][0].clone());
+        let whole = render_now(&shared, 120.0);
+        shared.set_slicing(Slicing::Eighths);
+        let set = wait_pads(&shared, |s| s.slices.is_some());
+        assert_eq!((set.clips.len(), shared.slice_tiles.load(Ordering::Relaxed)), (16, 16));
+        assert_eq!(set.clips.iter().map(|c| c.frames()).sum::<usize>(), whole.frames(), "nothing lost");
+        assert!(set.clips.iter().all(|c| c.one_shot));
+
+        // Files: numbered like the pads.
+        std::env::set_var("TEMPO_SAMPLER_EXPORT_DIR", std::env::temp_dir().join("tempo-sampler-test-export"));
+        let files = shared.export_pads().unwrap();
+        let names: Vec<String> = files.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert!(names[0].starts_with("01 ") && names[15].starts_with("16 "), "{names:?}");
+        assert!(names.is_sorted());
+        for (file, clip) in files.iter().zip(&set.clips) {
+            assert_eq!(hound::WavReader::open(file).unwrap().duration() as usize, clip.frames());
+        }
+        // Dragged again: the same files, not more of them.
+        assert_eq!(shared.export_pads().unwrap(), files);
+
+        // MIDI: the chop as it was, until something is played.
+        let (file, played) = shared.export_midi().unwrap();
+        assert!(!played && std::fs::read(&file).unwrap().starts_with(b"MThd"));
+        let pattern = set.in_order();
+        assert_eq!((pattern.beats, pattern.notes.len()), (8.0, 16));
+        assert!((pattern.notes[4].start - 2.0).abs() < 0.07, "slice 5 is on beat 3");
+        shared.played.push(10.0, None, 40, Some(1.0));
+        assert!(shared.export_midi().unwrap().1);
+
+        // A slice pressed in the window plays its pad, and lets go of it.
+        plugin.pads = Some(set.clone());
+        shared.press_pad(3);
+        assert_eq!(shared.gui_press.load(Ordering::Relaxed), 1 << 8 | 3);
+        shared.release_pad();
+        assert_eq!(shared.gui_release.load(Ordering::Relaxed), 1);
+
+        // Another chop: sliced again, and what was played is forgotten.
+        shared.select_chop(v.chops[v.group(2)][1].clone());
+        render_now(&shared, 120.0);
+        wait_pads(&shared, |s| s.slices.is_some() && !Arc::ptr_eq(&s.clips[0], &set.clips[0]));
+        assert_eq!(shared.played.count(), 0);
+        // Off: the chops are back.
+        shared.set_slicing(Slicing::Off);
+        let set = wait_pads(&shared, |s| s.slices.is_none());
+        assert_eq!(set.clips.len(), v.group(2).len());
+        assert_eq!(shared.slice_tiles.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repitch_param_rerenders_like_a_record() {
+        let plugin = TempoSampler::default();
+        let shared = plugin.shared.clone();
+        shared.transport.tempo.store(100.0, Ordering::Relaxed);
+        let stretched = render_now(&shared, 100.0);
+        let mut values = plugin.param_values();
+        values.pitch.repitch = true;
+        shared.apply_params(values);
+        let r = shared.current().unwrap();
+        assert!(r.pitch.repitch && r.samples != stretched.samples);
+        assert_eq!((r.frames(), r.bpm), (stretched.frames(), 100.0));
+        assert!(r.file_name().ends_with("100 BPM repitched.wav"), "{}", r.file_name());
+    }
+
     /// Times every main path on real files. Not part of the normal run:
     ///   TEMPO_SAMPLER_BENCH_FILES="loop.aif;song.wav;..." \
     ///   cargo test --release --lib bench_paths -- --ignored --nocapture
@@ -2344,7 +3259,7 @@ mod tests {
             let is_song = !bpm::is_loop(secs, bpm) && secs >= SONG_MIN_SECS;
             if is_song {
                 let t = Instant::now();
-                let a = chops::analyse_song(&mono, sr, bpm);
+                let a = chops::analyse_song(&mono, sr, bpm, &[]);
                 eprintln!("analyse song (chops)          {}  ({} chops)", ms(t), a.chops.len());
             }
             drop((stereo, mono));
@@ -2411,8 +3326,8 @@ mod tests {
                         eprintln!("mix 2 of 4 stems (whole song) {}  ({} samples)", ms(t), mixed.len());
                         *shared.stems.locked() = Some((sel.key.clone(), Arc::new(st)));
                         let t = Instant::now();
-                        let o = shared.mixed_chop_overviews(0b0101);
-                        eprintln!("mixed chop overviews          {}  ({:?})", ms(t), o.map(|o| o.len()));
+                        let o = shared.mixed_peaks(0b0101);
+                        eprintln!("mixed waveform                {}  ({:?})", ms(t), o.map(|o| o.len()));
                     } else {
                         eprintln!("(no cached stems)");
                     }

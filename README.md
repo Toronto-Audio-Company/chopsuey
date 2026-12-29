@@ -22,13 +22,23 @@ chopsuey is an instrument: put it on a MIDI track (it appears under Plug-Ins →
 
 **One shots:** next to 1, 2 and 4 bars, **One shots** shows single sounds instead of loops: phrases, shouts, horn blasts, anything with a pause either side. They play at their own speed (not stretched to the tempo), once, and a pad plays its one-shot to the end like a Drum Rack. Dragged one-shots carry no tempo, so Live doesn't warp them. One-shots follow the stem switches: in a full song, solo **Vocals** for spoken lines or **Other** for horns.
 
-**Saved with your set:** the selected sample, chop, bar length and stem switches come back when you reopen the set, pads included.
+**Your own chops:** the waveform shows the whole song. Drag across it to pick any part (it snaps to beats; hold Option to place it freely), move its ends, and **Keep chop** to add it to **Mine**. If the bars were counted from the wrong beat, select from a real downbeat and click **Bar starts here**.
 
-**Automation and MIDI mapping:** the stem switches, chop length, tempo (½×/1×/2×), Transpose, Detune, pad mode and Match loudness are plugin parameters: automate them or map them in Live (Configure, or MIDI Map mode).
+**Slicing:** **1/4**, **1/8**, **1/16** or **Hits** spreads the selected chop or loop over the pads, so you can play it in a new order.
+
+**Taking it all into Live:** drag **All pads** to drop every chop or slice, one file per pad, on a Drum Rack. Drag **MIDI** for what you last played on them.
+
+**Saved with your set:** the selected sample, chop, slicing, bar length, project key and stem switches come back when you reopen the set, pads included.
+
+**Automation and MIDI mapping:** the stem switches, chop length, tempo (½×/1×/2×), Transpose, Detune, Repitch, slicing, project key, pad mode and Match loudness are plugin parameters: automate them or map them in Live (Configure, or MIDI Map mode).
 
 **Browsing:** each sample shows its tempo and key ("88 BPM · Am · 2:18"; the key from the file name if it's there, else detected). Search matches names, folders and keys (`am`, `f#m`), and a range like `90-100` filters by tempo; words combine (`90-100 am`). Star a sample with the ☆ next to its title and show only starred ones with **Favourites**. Previews play at matched loudness (turn off with the Match loudness parameter); dragged files are untouched.
 
 **Pitch:** the **st** and **ct** boxes beside the tempo under the title are Transpose (±48 semitones) and Detune (±50 cents), like a clip's in Live: the tempo doesn't change. Drag up or down on a box, scroll over it, or double-click it to reset to 0. The shift applies to everything: previews, pads and dragged files (named with the shift, e.g. "… - 120 BPM +3st.wav").
+
+**Repitch** moves the pitch with the speed, like a record, instead of stretching.
+
+**Project key:** pick your set's key at the bottom left. Each sample shows how far it is from fitting ("+2 st"), one click shifts it there, and the list can hide what's more than two semitones away.
 
 **Dragged WAVs** are 24-bit at Live's sample rate and carry their tempo (an `acid` chunk) and, for loops, loop points (`smpl`), like sample-pack loops.
 

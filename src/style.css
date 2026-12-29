@@ -245,6 +245,37 @@ press-drag.row.muted .meta {
   height: auto;
 }
 
+/* Project key: 24 small keys, then the filter. */
+.key-chooser {
+  child-left: 8px;
+  child-right: 8px;
+  child-top: 4px;
+  child-bottom: 4px;
+  row-between: 4px;
+}
+button.key {
+  height: 24px;
+  border-width: 0px;
+  border-radius: 12px;
+  background-color: #1c1c1c;
+  child-space: 1s;
+}
+button.key:over {
+  background-color: #262626;
+}
+button.key label {
+  font-size: 11;
+  font-weight: regular;
+  color: #a3a3a3;
+}
+button.key:checked {
+  background-color: #e3e3e3;
+}
+button.key:checked label {
+  font-weight: bold;
+  color: #1a1a1a;
+}
+
 .folder-list {
   child-left: 8px;
   row-between: 0px;
@@ -391,6 +422,53 @@ button.icon-button icon {
   font-weight: bold;
 }
 
+/* Under the waveform: what to do with the selected chop. */
+button.tool {
+  child-left: 12px;
+  child-right: 12px;
+}
+button.tool label {
+  font-weight: regular;
+}
+button.tool.disabled {
+  background-color: #f6f6f6;
+  border-color: #ececec;
+}
+button.tool.disabled label {
+  color: #c4c4c4;
+}
+/* "+2 st to fit": by the title, while the sample isn't in the project key. */
+button.fit {
+  child-left: 12px;
+  child-right: 12px;
+}
+/* Dragged out rather than pressed: grip and label, no outline. */
+press-drag.drag-out {
+  height: 32px;
+  width: auto;
+  border-radius: 16px;
+  child-left: 4px;
+  child-right: 12px;
+  child-top: 1s;
+  child-bottom: 1s;
+}
+press-drag.drag-out:over {
+  background-color: #f1f1f1;
+}
+press-drag.drag-out icon {
+  color: #8a8a8a;
+}
+press-drag.drag-out.disabled label,
+press-drag.drag-out.disabled icon {
+  color: #c4c4c4;
+}
+/* The tiles' scrolling content fills the card (see .row-list): the sheet's
+   text width. */
+.tiles scroll_content,
+.tiles scroll_content > vstack {
+  width: 712px;
+}
+
 /* Transpose / Detune boxes, in a segmented track: drag up or down, scroll,
    double-click for 0. Raised and bold while shifted, like a checked tab. */
 pitch-box {
@@ -498,6 +576,15 @@ pitch-box.shifted {
 .card-title {
   height: 32px;
 }
+.card.stems {
+  height: 72px;
+  child-top: 1s;
+  child-bottom: 1s;
+}
+/* (Its own left replaces the card's inset.) */
+.card.stems .lead-icon {
+  left: 22px;
+}
 .card-title label {
   font-size: 14;
   font-weight: bold;
@@ -530,6 +617,10 @@ chop-tile {
 chop-tile:over {
   border-color: #d2d2d2;
   box-shadow: 0px 2px 8px #00000014;
+}
+/* The one the waveform and the buttons under it are about. */
+chop-tile.current {
+  border-color: #8a8a8a;
 }
 chop-tile:checked {
   background-color: #ffffff;

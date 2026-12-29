@@ -108,6 +108,8 @@ pub fn find_one_shots(mono: &[f32], sample_rate: u32, bpm: f32) -> Vec<Chop> {
             end: (b * hop).min(len),
             first_bar: n,
             bars: ONE_SHOT,
+            first_beat: 0,
+            beats: 0.0,
             bpm,
             score: peak((a, b)),
         })

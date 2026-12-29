@@ -1,23 +1,23 @@
-//! Dragging a file out of the plugin window into the host (or Finder).
+//! Dragging files out of the plugin window into the host (or Finder).
 //!
 //! vizia/baseview can only receive file drops, not start them, so this talks
 //! to the OS directly. macOS only for now; Windows would need an OLE
 //! `DoDragDrop` equivalent.
 
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::PathBuf;
 
-/// Starts an OS drag of the file at `path`. `parent_view` is the native view
+/// Starts an OS drag of `paths`, in that order. `parent_view` is the native view
 /// the host gave us when it opened the editor. Must be called on the GUI
 /// (main) thread while the mouse button is held.
-pub fn start_file_drag(parent_view: *mut c_void, path: &Path) -> Result<(), String> {
+pub fn start_file_drag(parent_view: *mut c_void, paths: &[PathBuf]) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        mac::start_file_drag(parent_view, path)
+        mac::start_file_drag(parent_view, paths)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (parent_view, path);
+        let _ = (parent_view, paths);
         Err("Dragging out is only implemented on macOS so far".into())
     }
 }
@@ -26,7 +26,7 @@ pub fn start_file_drag(parent_view: *mut c_void, path: &Path) -> Result<(), Stri
 mod mac {
     use std::cell::OnceCell;
     use std::ffi::c_void;
-    use std::path::Path;
+    use std::path::PathBuf;
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, ProtocolObject};
@@ -74,8 +74,11 @@ mod mac {
         static SOURCE: OnceCell<Retained<DragSource>> = const { OnceCell::new() };
     }
 
-    pub fn start_file_drag(parent_view: *mut c_void, path: &Path) -> Result<(), String> {
+    pub fn start_file_drag(parent_view: *mut c_void, paths: &[PathBuf]) -> Result<(), String> {
         let mtm = MainThreadMarker::new().ok_or("drag must start on the main thread")?;
+        if paths.is_empty() {
+            return Err("nothing to drag".into());
+        }
         if parent_view.is_null() {
             return Err("plugin window is not open".into());
         }
@@ -101,28 +104,32 @@ mod mac {
         )
         .ok_or("could not create drag event")?;
 
-        let path_str = path.to_str().ok_or("export path is not valid UTF-8")?;
-        let ns_path = NSString::from_str(path_str);
-        let url = NSURL::fileURLWithPath(&ns_path);
-
-        // NSURL writes a file URL to the drag pasteboard, same as dragging from Finder.
-        let item = NSDraggingItem::initWithPasteboardWriter(
-            NSDraggingItem::alloc(),
-            ProtocolObject::from_ref(&*url),
-        );
-
-        // Show the file's Finder icon under the cursor while dragging.
-        let icon = NSWorkspace::sharedWorkspace().iconForFile(&ns_path);
         let p = view.convertPoint_fromView(loc_in_window, None);
-        let size = 48.0;
-        let frame = NSRect::new(
-            NSPoint::new(p.x - size / 2.0, p.y - size / 2.0),
-            NSSize::new(size, size),
-        );
-        let icon_obj: &AnyObject = icon.as_ref();
-        unsafe { item.setDraggingFrame_contents(frame, Some(icon_obj)) };
-
-        let items = NSArray::from_retained_slice(&[item]);
+        let mut items = Vec::with_capacity(paths.len());
+        for (i, path) in paths.iter().enumerate() {
+            let path_str = path.to_str().ok_or("export path is not valid UTF-8")?;
+            let ns_path = NSString::from_str(path_str);
+            let url = NSURL::fileURLWithPath(&ns_path);
+            // NSURL writes a file URL to the drag pasteboard, same as
+            // dragging from Finder.
+            let item = NSDraggingItem::initWithPasteboardWriter(
+                NSDraggingItem::alloc(),
+                ProtocolObject::from_ref(&*url),
+            );
+            // Show the file's Finder icon under the cursor while dragging;
+            // several fan out a little, like a pile.
+            let icon = NSWorkspace::sharedWorkspace().iconForFile(&ns_path);
+            let size = 48.0;
+            let shift = 4.0 * i.min(4) as f64;
+            let frame = NSRect::new(
+                NSPoint::new(p.x - size / 2.0 + shift, p.y - size / 2.0 + shift),
+                NSSize::new(size, size),
+            );
+            let icon_obj: &AnyObject = icon.as_ref();
+            unsafe { item.setDraggingFrame_contents(frame, Some(icon_obj)) };
+            items.push(item);
+        }
+        let items = NSArray::from_retained_slice(&items);
         SOURCE.with(|cell| {
             let source = cell.get_or_init(|| DragSource::new(mtm));
             let session = view.beginDraggingSessionWithItems_event_source(

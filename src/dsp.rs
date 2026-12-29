@@ -159,6 +159,67 @@ pub fn resample_stereo(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     out
 }
 
+/// Plays interleaved stereo `x` at another speed, like a record: `n_out`
+/// output frames over the whole input. `wrap` treats the input as a loop
+/// (its end runs into its start), so the seam stays seamless. Anti-aliased
+/// when speeding up.
+pub fn respeed_stereo(x: &[f32], n_out: usize, wrap: bool) -> Vec<f32> {
+    let n_in = x.len() / 2;
+    if n_in == 0 || n_out == n_in {
+        return x.to_vec();
+    }
+    let step = n_in as f64 / n_out.max(1) as f64;
+    // The filter only depends on how much of the spectrum has to go; in
+    // steps of 1/64, so tempo automation reuses a few tables.
+    let keep = ((64.0 / step).floor() as u32).clamp(8, 64);
+    let (half, table) = sinc_table(64, keep);
+    let taps = 2 * half as usize;
+    let mut out = vec![0.0f32; n_out * 2];
+    let fill = |first: usize, out: &mut [f32]| {
+        for (k, o) in out.chunks_exact_mut(2).enumerate() {
+            let t = (first + k) as f64 * step;
+            let base = t.floor() as isize;
+            let p = (((t - base as f64) * PHASES as f64) as usize).min(PHASES - 1);
+            let row = &table[p * taps..(p + 1) * taps];
+            let start = base - half + 1;
+            let (mut l, mut r) = (0.0f32, 0.0f32);
+            if start >= 0 && start as usize + taps <= n_in {
+                let src = &x[2 * start as usize..2 * (start as usize + taps)];
+                for (s, &w) in src.chunks_exact(2).zip(row) {
+                    l += s[0] * w;
+                    r += s[1] * w;
+                }
+            } else {
+                for (j, &w) in row.iter().enumerate() {
+                    let mut i = start + j as isize;
+                    if wrap {
+                        i = i.rem_euclid(n_in as isize);
+                    }
+                    if (0..n_in as isize).contains(&i) {
+                        l += x[2 * i as usize] * w;
+                        r += x[2 * i as usize + 1] * w;
+                    }
+                }
+            }
+            o[0] = l;
+            o[1] = r;
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(12);
+    if threads <= 1 || n_out < 50_000 {
+        fill(0, &mut out);
+    } else {
+        let chunk = n_out.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (c, part) in out.chunks_mut(chunk * 2).enumerate() {
+                let fill = &fill;
+                scope.spawn(move || fill(c * chunk, part));
+            }
+        });
+    }
+    out
+}
+
 const PHASES: usize = 2048;
 
 /// The polyphase filter for `from` → `to` Hz: (half-width in taps, table of
@@ -231,5 +292,33 @@ mod tests {
         assert_eq!(back.len(), x.len());
         let err = back[4000..90000].iter().zip(&x[4000..90000]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(err < 0.005, "round-trip max error {err}");
+    }
+
+    /// Slower or faster like a record: the pitch follows the speed, the
+    /// level doesn't, and a loop has no bump at its seam.
+    #[test]
+    fn respeeding_moves_the_pitch_with_the_speed() {
+        // 100 whole cycles in 48 000 frames, so it loops.
+        let x: Vec<f32> = (0..48_000)
+            .flat_map(|i| {
+                let v = 0.5 * (std::f32::consts::TAU * 100.0 * i as f32 / 48_000.0).sin();
+                [v, v]
+            })
+            .collect();
+        for n_out in [60_000usize, 41_000, 24_000, 48_001] {
+            let y = respeed_stereo(&x, n_out, true);
+            assert_eq!(y.len(), n_out * 2);
+            // Still exactly 100 cycles, now over n_out frames, at every
+            // sample including the ones around the seam.
+            let worst = (0..n_out)
+                .map(|i| {
+                    let want = 0.5 * (std::f32::consts::TAU * 100.0 * i as f32 / n_out as f32).sin();
+                    (y[i * 2] - want).abs()
+                })
+                .fold(0.0f32, f32::max);
+            assert!(worst < 2e-3, "{n_out}: off by {worst}");
+        }
+        assert_eq!(respeed_stereo(&x, 48_000, true), x, "same speed: untouched");
+        assert!(respeed_stereo(&[], 10, false).is_empty());
     }
 }

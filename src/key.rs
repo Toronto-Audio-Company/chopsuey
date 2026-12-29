@@ -179,6 +179,36 @@ pub fn key_from_name(name: &str) -> Option<String> {
     None
 }
 
+/// Project keys to choose from: 0 is none, 1..=12 the major keys and
+/// 13..=24 the minor keys, both from C up.
+pub const PROJECT_KEYS: i32 = 24;
+
+/// The name of project key `i` ("Am"), or `None` for 0.
+pub fn project_key_name(i: i32) -> Option<String> {
+    let k = usize::try_from(i - 1).ok().filter(|&k| k < 24)?;
+    Some(format!("{}{}", NAMES[k % 12], if k >= 12 { "m" } else { "" }))
+}
+
+/// The major key with the same notes, as a pitch class: a minor key's is
+/// three semitones up (Am and C are the same notes).
+fn relative_major(key: &str) -> Option<i32> {
+    let (root, minor) = match key.strip_suffix('m') {
+        Some(root) => (root, true),
+        None => (key, false),
+    };
+    let pc = NAMES.iter().position(|n| *n == root)? as i32;
+    Some(if minor { (pc + 3) % 12 } else { pc })
+}
+
+/// The smallest pitch shift, in semitones, that puts a sample in `sample`
+/// key (as heard after `already` semitones of shift, which needn't be
+/// whole) into the notes of `project`. `None` if either isn't a key.
+pub fn shift_to_fit(sample: &str, project: &str, already: f32) -> Option<f32> {
+    let apart = (relative_major(project)? - relative_major(sample)?) as f32 - already;
+    let shift = apart.rem_euclid(12.0);
+    Some(if shift > 6.0 { shift - 12.0 } else { shift })
+}
+
 /// RMS level in dBFS.
 pub fn loudness_db(mono: &[f32]) -> f32 {
     if mono.is_empty() {
@@ -248,5 +278,30 @@ mod tests {
         assert!((db + 16.99).abs() < 0.1, "{db}");
         assert!((matching_gain(db) - 1.12).abs() < 0.02);
         assert_eq!(matching_gain(-60.0), 10f32.powf(12.0 / 20.0), "limited to +12 dB");
+    }
+
+    #[test]
+    fn project_keys() {
+        assert_eq!(project_key_name(0), None);
+        assert_eq!(project_key_name(1).as_deref(), Some("C"));
+        assert_eq!(project_key_name(22).as_deref(), Some("Am"));
+        assert_eq!(project_key_name(24).as_deref(), Some("Bm"));
+        assert_eq!(project_key_name(25), None);
+    }
+
+    #[test]
+    fn shifts_that_fit() {
+        let fit = |a, b| shift_to_fit(a, b, 0.0);
+        assert_eq!(fit("Am", "Am"), Some(0.0));
+        assert_eq!(fit("Am", "C"), Some(0.0), "relative keys share their notes");
+        assert_eq!(fit("G", "Am"), Some(5.0));
+        assert_eq!(fit("Bbm", "Am"), Some(-1.0), "down one, not up eleven");
+        assert_eq!(fit("G#m", "Am"), None, "not our spelling");
+        assert_eq!(fit("C", "F#"), Some(6.0));
+        assert_eq!(fit("", "Am"), None);
+        // Repitched 1.33 st down already: the rest of the way to the
+        // nearest fit.
+        let shift = shift_to_fit("Am", "Am", -1.33).unwrap();
+        assert!((shift - 1.33).abs() < 1e-4);
     }
 }

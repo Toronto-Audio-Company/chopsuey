@@ -34,22 +34,43 @@ pub struct LoopAsset {
 pub struct Pitch {
     pub semitones: i32,
     pub cents: i32,
+    /// Match the tempo by playing faster or slower, like a record, so the
+    /// pitch moves with it (Live's Re-Pitch warp mode), instead of
+    /// stretching. The semitones and cents come on top.
+    pub repitch: bool,
+}
+
+/// Semitones the pitch moves when something at `from` BPM is played at `to`
+/// BPM by changing its speed.
+pub fn repitch_semitones(from: f32, to: f32) -> f32 {
+    if from > 0.0 && to > 0.0 { 12.0 * (to / from).log2() } else { 0.0 }
 }
 
 impl Pitch {
-    pub const NONE: Pitch = Pitch { semitones: 0, cents: 0 };
+    pub const NONE: Pitch = Pitch { semitones: 0, cents: 0, repitch: false };
+
+    /// The nearest whole semitones and cents to `semitones`.
+    pub fn from_semitones(semitones: f32, repitch: bool) -> Pitch {
+        let whole = semitones.round();
+        Pitch { semitones: whole as i32, cents: ((semitones - whole) * 100.0).round() as i32, repitch }
+    }
 
     pub fn total_semitones(self) -> f32 {
         self.semitones as f32 + self.cents as f32 / 100.0
     }
 
+    /// No shift of its own (repitching may still move the pitch).
     pub fn is_none(self) -> bool {
         self.semitones == 0 && self.cents == 0
     }
 
-    /// " +3st", " -2st +15ct", " +20ct", or "" for no shift (file names).
+    /// " +3st", " -2st +15ct", " repitched +20ct", or "" for no shift (file
+    /// names).
     pub fn suffix(self) -> String {
         let mut s = String::new();
+        if self.repitch {
+            s += " repitched";
+        }
         if self.semitones != 0 {
             s += &format!(" {:+}st", self.semitones);
         }
@@ -171,6 +192,42 @@ impl LoopAsset {
         }
     }
 
+    /// Nothing to do to it at `target_bpm`: no shift, and already at that
+    /// tempo (or played at its own speed).
+    fn is_as_is(&self, target_bpm: f32) -> bool {
+        self.pitch.is_none() && (self.one_shot || self.bpm == target_bpm)
+    }
+
+    /// When repitching: this at `target_bpm` by changing its speed, leaving
+    /// only the semitones and cents to do. Quick even for a whole song.
+    fn respeeded(&self, target_bpm: f32) -> Option<LoopAsset> {
+        if !self.pitch.repitch {
+            return None;
+        }
+        let samples = if self.one_shot || self.bpm == target_bpm {
+            self.samples.clone()
+        } else {
+            let out_frames = (self.frames() as f64 * self.ratio(target_bpm)).round() as usize;
+            Arc::new(crate::dsp::respeed_stereo(&self.samples, out_frames, self.is_loop))
+        };
+        Some(LoopAsset {
+            key: self.key.clone(),
+            name: self.name.clone(),
+            bpm: target_bpm,
+            samples,
+            pitch: Pitch { repitch: false, ..self.pitch },
+            ..*self
+        })
+    }
+
+    /// Exactly `beats` beats long, and whether it repeats: for chops, whose
+    /// length is known rather than worked out from the tempo.
+    pub fn with_length(mut self, beats: f32, is_loop: bool) -> Self {
+        self.beats = beats;
+        self.is_loop = is_loop;
+        self
+    }
+
     /// The same audio (shared, not copied), transposed by `pitch`.
     pub fn with_pitch(mut self, pitch: Pitch) -> Self {
         self.pitch = pitch;
@@ -277,9 +334,12 @@ impl LoopAsset {
         let in_frames = self.frames();
         let ratio = self.ratio(target_bpm);
         let out_frames = (in_frames as f64 * ratio).round() as usize;
+        if let Some(asset) = self.respeeded(target_bpm) {
+            return RenderedLoop { pitch: self.pitch, ..asset.stretch_to(target_bpm) };
+        }
         let mut stretch = self.pitch.stretcher(self.sample_rate);
 
-        let samples = if self.one_shot && self.pitch.is_none() {
+        let samples = if self.is_as_is(target_bpm) {
             self.samples.to_vec() // played as it is
         } else if self.is_loop {
             // Half a second of context each side: several times the
@@ -304,7 +364,10 @@ impl LoopAsset {
     /// `stretch_to` for songs, giving up (None) as soon as `cancelled()`
     /// says the result is no longer wanted.
     pub fn stretch_to_cancellable(&self, target_bpm: f32, cancelled: &dyn Fn() -> bool) -> Option<RenderedLoop> {
-        if self.is_loop {
+        if let Some(asset) = self.respeeded(target_bpm) {
+            return Some(RenderedLoop { pitch: self.pitch, ..asset.stretch_to_cancellable(target_bpm, cancelled)? });
+        }
+        if self.is_loop || self.is_as_is(target_bpm) {
             return Some(self.stretch_to(target_bpm));
         }
         let out_frames = (self.frames() as f64 * self.ratio(target_bpm)).round() as usize;
@@ -317,6 +380,14 @@ impl LoopAsset {
     /// asked and keeps the start, so it matches the full render (the
     /// stretcher only looks a short way ahead).
     pub fn stretch_start(&self, target_bpm: f32, in_frames: usize) -> RenderedLoop {
+        if let Some(asset) = self.respeeded(target_bpm) {
+            let in_frames = (in_frames as f64 * self.ratio(target_bpm)) as usize;
+            return RenderedLoop { pitch: self.pitch, ..asset.stretch_start(target_bpm, in_frames) };
+        }
+        if self.is_as_is(target_bpm) {
+            let keep = in_frames.min(self.frames());
+            return self.rendered(target_bpm, self.samples[..keep * 2].to_vec(), true);
+        }
         let ratio = self.ratio(target_bpm);
         let out_frames = (self.frames() as f64 * ratio).round() as usize;
         let keep = ((in_frames as f64 * ratio).round() as usize).min(out_frames);
@@ -412,6 +483,12 @@ impl LoopAsset {
     }
 }
 
+/// "71 BPM", "92.5 BPM": how a tempo is written in file names.
+pub fn bpm_label(bpm: f32) -> String {
+    let bpm = format!("{bpm:.2}");
+    format!("{} BPM", bpm.trim_end_matches('0').trim_end_matches('.'))
+}
+
 impl RenderedLoop {
     pub fn frames(&self) -> usize {
         self.samples.len() / 2
@@ -428,15 +505,54 @@ impl RenderedLoop {
         if self.one_shot {
             return format!("{}{}.wav", self.name, self.pitch.suffix());
         }
-        let bpm = format!("{:.2}", self.bpm);
-        let bpm = bpm.trim_end_matches('0').trim_end_matches('.');
-        format!("{} - {bpm} BPM{}.wav", self.name, self.pitch.suffix())
+        format!("{} - {}{}.wav", self.name, bpm_label(self.bpm), self.pitch.suffix())
     }
 
-    /// Writes a 24-bit stereo WAV into `dir` and returns its path.
-    pub fn write_wav(&self, dir: &Path) -> Result<PathBuf, hound::Error> {
-        std::fs::create_dir_all(dir)?;
-        let path = dir.join(self.file_name());
+    /// Frames `start..end` of this render as a clip of its own, named
+    /// `name`: it plays once, and is faded over a few milliseconds at both
+    /// ends so the cuts don't click.
+    pub fn slice(&self, start: usize, end: usize, name: &str) -> RenderedLoop {
+        let end = end.min(self.frames());
+        let start = start.min(end);
+        let mut samples = self.samples[start * 2..end * 2].to_vec();
+        let frames = end - start;
+        // Quick in, so a hit keeps its attack.
+        let (fade_in, fade_out) = (self.sample_rate as usize / 1000, self.sample_rate as usize / 200);
+        for (i, g) in (0..fade_in.min(frames)).map(|i| (i, i as f32 / fade_in as f32)) {
+            samples[i * 2] *= g;
+            samples[i * 2 + 1] *= g;
+        }
+        for (i, g) in (0..fade_out.min(frames)).map(|i| (frames - 1 - i, i as f32 / fade_out as f32)) {
+            samples[i * 2] *= g;
+            samples[i * 2 + 1] *= g;
+        }
+        let at = |f: usize| f as f32 / self.frames().max(1) as f32;
+        let key = format!("{}/{start}-{end}", self.key);
+        RenderedLoop {
+            key_hash: key_hash(&key),
+            key,
+            name: name.to_string(),
+            bpm: self.bpm,
+            beats: self.beats * (at(end) - at(start)),
+            is_loop: false,
+            span: self.span.map(|(a, b)| (a + (b - a) * at(start), a + (b - a) * at(end))),
+            sample_rate: self.sample_rate,
+            samples,
+            partial: false,
+            pitch: self.pitch,
+            one_shot: true,
+        }
+    }
+
+    /// Writes a 24-bit stereo WAV into `dir` and returns its path. A file
+    /// of the same name with other audio in it is left alone (see
+    /// `write_unique`).
+    pub fn write_wav(&self, dir: &Path) -> std::io::Result<PathBuf> {
+        self.write_wav_as(dir, &self.file_name())
+    }
+
+    /// `write_wav` under a given file name.
+    pub fn write_wav_as(&self, dir: &Path, file_name: &str) -> std::io::Result<PathBuf> {
         let spec = hound::WavSpec {
             channels: 2,
             sample_rate: self.sample_rate,
@@ -451,8 +567,7 @@ impl RenderedLoop {
             let v = (s.clamp(-1.0, 1.0) * max) as i32;
             data.extend_from_slice(&v.to_le_bytes()[..3]);
         }
-        write_wav_pcm(&path, spec, &data, &self.tempo_chunks())?;
-        Ok(path)
+        write_unique(dir, file_name, &wav_pcm(spec, &data, &self.tempo_chunks()))
     }
 
     /// The chunks that tell a DAW what this file is, as sample packs carry:
@@ -501,37 +616,76 @@ impl RenderedLoop {
     }
 }
 
-/// Writes a plain integer PCM WAV (`spec.bits_per_sample`, packed): RIFF
-/// header, `fmt ` chunk, any `extra` chunks, then `data` (already
-/// little-endian samples).
+/// Writes `bytes` into `dir` as `file_name`, or as "name (2).ext", "(3)"...
+/// if that name is taken by a file with other contents. Live sets point at
+/// the files dragged into them, so an existing file is never changed; the
+/// same contents again reuse the file that has them.
+pub fn write_unique(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((stem, ext)) => (stem, format!(".{ext}")),
+        None => (file_name, String::new()),
+    };
+    for n in 1u32.. {
+        let path = if n == 1 { dir.join(file_name) } else { dir.join(format!("{stem} ({n}){ext}")) };
+        // `create_new` fails if the file exists, so two plugin instances
+        // exporting at once can't write over each other either.
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes) {
+                    let _ = std::fs::remove_file(&path); // half a file is no use
+                    return Err(e);
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let same_size = std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64);
+                if same_size && std::fs::read(&path).is_ok_and(|old| old == bytes) {
+                    return Ok(path);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("there are more names than files")
+}
+
+/// Writes a plain integer PCM WAV, replacing what's there (the stem cache).
 pub fn write_wav_pcm(path: &Path, spec: hound::WavSpec, data: &[u8], extra: &[([u8; 4], Vec<u8>)]) -> std::io::Result<()> {
+    std::fs::write(path, wav_pcm(spec, data, extra))
+}
+
+/// A plain integer PCM WAV (`spec.bits_per_sample`, packed): RIFF header,
+/// `fmt ` chunk, any `extra` chunks, then `data` (already little-endian
+/// samples).
+fn wav_pcm(spec: hound::WavSpec, data: &[u8], extra: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     let ch = spec.channels as u32;
     let bytes = spec.bits_per_sample as u32 / 8;
     let block = ch * bytes;
     let extra_len: u32 = extra.iter().map(|(_, c)| 8 + c.len() as u32 + (c.len() as u32 & 1)).sum();
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    f.write_all(b"RIFF")?;
-    f.write_all(&(36 + extra_len + data.len() as u32).to_le_bytes())?;
-    f.write_all(b"WAVEfmt ")?;
-    f.write_all(&16u32.to_le_bytes())?;
-    f.write_all(&1u16.to_le_bytes())?; // PCM
-    f.write_all(&(ch as u16).to_le_bytes())?;
-    f.write_all(&spec.sample_rate.to_le_bytes())?;
-    f.write_all(&(spec.sample_rate * block).to_le_bytes())?;
-    f.write_all(&(block as u16).to_le_bytes())?;
-    f.write_all(&spec.bits_per_sample.to_le_bytes())?;
+    let mut f = Vec::with_capacity(44 + extra_len as usize + data.len());
+    f.extend_from_slice(b"RIFF");
+    f.extend_from_slice(&(36 + extra_len + data.len() as u32).to_le_bytes());
+    f.extend_from_slice(b"WAVEfmt ");
+    f.extend_from_slice(&16u32.to_le_bytes());
+    f.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    f.extend_from_slice(&(ch as u16).to_le_bytes());
+    f.extend_from_slice(&spec.sample_rate.to_le_bytes());
+    f.extend_from_slice(&(spec.sample_rate * block).to_le_bytes());
+    f.extend_from_slice(&(block as u16).to_le_bytes());
+    f.extend_from_slice(&spec.bits_per_sample.to_le_bytes());
     for (id, chunk) in extra {
-        f.write_all(id)?;
-        f.write_all(&(chunk.len() as u32).to_le_bytes())?;
-        f.write_all(chunk)?;
+        f.extend_from_slice(id);
+        f.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        f.extend_from_slice(chunk);
         if chunk.len() % 2 == 1 {
-            f.write_all(&[0])?; // chunks are word-aligned
+            f.push(0); // chunks are word-aligned
         }
     }
-    f.write_all(b"data")?;
-    f.write_all(&(data.len() as u32).to_le_bytes())?;
-    f.write_all(data)?;
-    f.flush()
+    f.extend_from_slice(b"data");
+    f.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    f.extend_from_slice(data);
+    f
 }
 
 /// Where exported WAVs go. Persistent (not a cache folder), because Ableton
@@ -613,7 +767,7 @@ mod tests {
         assert_eq!(r.samples[0], 0.0, "faded in");
         assert!(r.samples[r.samples.len() - 1].abs() < 1e-3, "faded out");
         // Pitched: same length.
-        let up = LoopAsset::new("k", "shot", 97.0, sr as u32, tone).into_one_shot().with_pitch(Pitch { semitones: 12, cents: 0 });
+        let up = LoopAsset::new("k", "shot", 97.0, sr as u32, tone).into_one_shot().with_pitch(Pitch { semitones: 12, cents: 0, repitch: false });
         assert_eq!(up.stretch_to(140.0).frames(), 2 * sr);
     }
 
@@ -637,10 +791,10 @@ mod tests {
         for (secs, bpm) in [(2, 120.0), (5, 120.0)] {
             let a = LoopAsset::new("sine", "sine", bpm, sr as u32, sine(secs));
             for (pitch, want) in [
-                (Pitch { semitones: 12, cents: 0 }, 880.0),
-                (Pitch { semitones: -12, cents: 0 }, 220.0),
-                (Pitch { semitones: 3, cents: 0 }, 440.0 * 2f32.powf(3.0 / 12.0)),
-                (Pitch { semitones: 0, cents: 50 }, 440.0 * 2f32.powf(0.5 / 12.0)),
+                (Pitch { semitones: 12, cents: 0, repitch: false }, 880.0),
+                (Pitch { semitones: -12, cents: 0, repitch: false }, 220.0),
+                (Pitch { semitones: 3, cents: 0, repitch: false }, 440.0 * 2f32.powf(3.0 / 12.0)),
+                (Pitch { semitones: 0, cents: 50, repitch: false }, 440.0 * 2f32.powf(0.5 / 12.0)),
             ] {
                 let a = LoopAsset::new("sine", "sine", bpm, sr as u32, a.samples.clone()).with_pitch(pitch);
                 let r = a.stretch_to(80.0);
@@ -733,6 +887,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Live sets point at dragged files, so a different clip that happens to
+    /// have the same name (the song at 2×, say, where "chop 3" is other
+    /// audio) must never replace one. The same clip again reuses its file.
+    #[test]
+    fn exports_never_replace_a_different_clip() {
+        let dir = std::env::temp_dir().join(format!("tempo-sampler-unique-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = LoopAsset::test_loop().stretch_to(100.0);
+        let mut other = LoopAsset::test_loop().stretch_to(100.0);
+        other.samples.iter_mut().for_each(|s| *s *= 0.5);
+        let a = first.write_wav(&dir).unwrap();
+        let original = std::fs::read(&a).unwrap();
+        let b = other.write_wav(&dir).unwrap();
+        assert!(std::fs::read(&a).unwrap() == original, "the first file is untouched");
+        assert_eq!(b.file_name().unwrap(), "Test Loop - 100 BPM (2).wav");
+        assert_eq!(first.write_wav(&dir).unwrap(), a, "same clip, same file");
+        assert_eq!(other.write_wav(&dir).unwrap(), b);
+        // Stretching the same thing again gives the same bytes.
+        assert_eq!(LoopAsset::test_loop().stretch_to(100.0).write_wav(&dir).unwrap(), a);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The in-memory WAV decoder gives exactly what hound's reader gives.
     #[test]
     fn fast_wav_decode_matches_hound() {
@@ -785,18 +962,106 @@ mod tests {
         };
         assert_eq!(mk(71.0).file_name(), "Test Loop - 71 BPM.wav");
         assert_eq!(mk(92.5).file_name(), "Test Loop - 92.5 BPM.wav");
-        let pitched = |semitones, cents| RenderedLoop { pitch: Pitch { semitones, cents }, ..mk(120.0) };
+        let pitched = |semitones, cents| RenderedLoop { pitch: Pitch { semitones, cents, repitch: false }, ..mk(120.0) };
+        let repitched = RenderedLoop { pitch: Pitch { semitones: 1, cents: 0, repitch: true }, ..mk(120.0) };
+        assert_eq!(repitched.file_name(), "Test Loop - 120 BPM repitched +1st.wav");
         assert_eq!(pitched(3, 0).file_name(), "Test Loop - 120 BPM +3st.wav");
         assert_eq!(pitched(-12, 25).file_name(), "Test Loop - 120 BPM -12st +25ct.wav");
         assert_eq!(pitched(0, -50).file_name(), "Test Loop - 120 BPM -50ct.wav");
         let shot = |semitones| RenderedLoop {
             name: "Song - one shot 3".into(),
             one_shot: true,
-            pitch: Pitch { semitones, cents: 0 },
+            pitch: Pitch { semitones, ..Pitch::NONE },
             ..mk(120.0)
         };
         assert_eq!(shot(0).file_name(), "Song - one shot 3.wav");
         assert_eq!(shot(-5).file_name(), "Song - one shot 3 -5st.wav");
         assert!(shot(0).tempo_chunks().is_empty());
+    }
+
+    /// The amplitude of `hz` in a tenth of a second from the middle of `r`
+    /// (short, because a pitch shifter's phase wanders over longer ones).
+    fn level_at(r: &RenderedLoop, hz: f32) -> f32 {
+        let (from, n) = (r.frames() / 2, r.sample_rate as usize / 10);
+        let w = std::f32::consts::TAU * hz / r.sample_rate as f32;
+        let (mut re, mut im) = (0.0f32, 0.0f32);
+        for i in 0..n {
+            // Hann, so nearby tones don't leak in.
+            let hann = 1.0 - (std::f32::consts::TAU * i as f32 / n as f32).cos();
+            let v = r.samples[(from + i) * 2] * hann;
+            re += v * (w * i as f32).cos();
+            im += v * (w * i as f32).sin();
+        }
+        2.0 * re.hypot(im) / n as f32
+    }
+
+    /// Repitching matches the tempo exactly and moves the pitch with it;
+    /// semitones on top move only the pitch.
+    #[test]
+    fn repitch_changes_speed_and_pitch_together() {
+        // Two bars at 120 BPM of a 440 Hz tone (1760 cycles: it loops).
+        let tone: Vec<f32> = (0..4 * 48_000)
+            .flat_map(|i| {
+                let v = 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin();
+                [v, v]
+            })
+            .collect();
+        let at = |bpm: f32, semitones: i32, repitch: bool| {
+            LoopAsset::new("k", "tone", 120.0, 48_000, tone.clone())
+                .with_pitch(Pitch { semitones, cents: 0, repitch })
+                .stretch_to(bpm)
+        };
+        let slow = at(90.0, 0, true);
+        assert_eq!(slow.frames(), at(90.0, 0, false).frames(), "same length as stretching");
+        assert!(slow.is_loop && slow.beats == 8.0 && slow.bpm == 90.0 && slow.pitch.repitch);
+        assert!((level_at(&slow, 330.0) - 0.5).abs() < 0.01, "440 Hz slowed to 330");
+        assert!(level_at(&slow, 440.0) < 0.01);
+        assert!((repitch_semitones(120.0, 90.0) + 4.98).abs() < 0.01);
+        // Up an octave on top: 660 Hz, same length.
+        let up = at(90.0, 12, true);
+        assert_eq!(up.frames(), slow.frames());
+        assert!((level_at(&up, 660.0) - 0.5).abs() < 0.05, "{}", level_at(&up, 660.0));
+        assert!(level_at(&up, 330.0) < 0.02);
+        // At its own tempo it isn't touched at all.
+        assert_eq!(at(120.0, 0, true).samples, tone);
+    }
+
+    #[test]
+    fn repitched_songs_start_the_same_as_the_full_render() {
+        let looped = LoopAsset::test_loop();
+        let mut samples = Vec::new();
+        while samples.len() < 2 * 48_000 * 30 {
+            samples.extend_from_slice(&looped.samples);
+        }
+        samples.truncate(2 * 48_000 * 30 + 246);
+        for semitones in [0, 2] {
+            let song = LoopAsset::new("song", "song", 118.7, 48_000, samples.clone())
+                .with_pitch(Pitch { semitones, cents: 0, repitch: true });
+            assert!(!song.is_loop);
+            let full = song.stretch_to_cancellable(90.0, &|| false).unwrap();
+            let start = song.stretch_start(90.0, 48_000 * 10);
+            assert!(start.partial && start.pitch == song.pitch && full.pitch == song.pitch);
+            assert!((start.duration_secs() - 10.0 * 118.7 / 90.0).abs() < 0.01);
+            assert!(start.samples[..] == full.samples[..start.samples.len()], "{semitones} st");
+        }
+    }
+
+    /// Slices played one after the other are the chop again, apart from the
+    /// few milliseconds of fades at the cuts.
+    #[test]
+    fn slices_add_up_to_the_chop() {
+        let mut chop = LoopAsset::test_loop().stretch_to(100.0);
+        chop.span = Some((0.5, 0.6));
+        let n = chop.frames();
+        let parts = [chop.slice(0, n / 4, "a"), chop.slice(n / 4, n, "b")];
+        assert_eq!(parts[0].frames() + parts[1].frames(), n);
+        assert_eq!(parts[0].beats, 2.0);
+        assert!((parts[1].span.unwrap().0 - 0.525).abs() < 1e-5);
+        assert!(parts.iter().all(|p| p.one_shot && p.tempo_chunks().is_empty()));
+        let middle = parts[1].frames() / 2;
+        assert_eq!(parts[1].samples[middle * 2], chop.samples[(n / 4 + middle) * 2]);
+        assert_eq!((parts[1].samples[0], *parts[1].samples.last().unwrap()), (0.0, 0.0));
+        assert_ne!(parts[0].key_hash, parts[1].key_hash);
+        assert_eq!(parts[0].file_name(), "a.wav");
     }
 }

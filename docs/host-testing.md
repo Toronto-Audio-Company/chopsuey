@@ -34,6 +34,8 @@ Use both Apple Silicon and Intel (or Live under Rosetta) for the universal build
 **Export and stems**
 - [ ] Freeze a track, then export audio (offline bounce). The pads render in the bounce at the right time.
 - [ ] Drag a loop, a chop and a one-shot into the set. Their tempo and warping are right.
+- [ ] Slice a chop, drag **All pads** onto an empty Drum Rack: the slices fill the pads from C1 up, in order. Then drag **MIDI** onto the same track and play it: it sounds like the chop.
+- [ ] Play the slices from a keyboard in a new order and drag **MIDI** again: the clip has what you played, in time.
 - [ ] Split a song into stems, then close the set mid-split. No `chopsuey-stems` process is left running (check Activity Monitor).
 - [ ] Split while 3 instances each ask for stems: they take turns and Live stays smooth.
 
